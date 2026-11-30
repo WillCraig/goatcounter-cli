@@ -77,7 +77,7 @@ func TestStatsQuery(t *testing.T) {
 		}
 		seen[r.URL.Path] = true
 		q := r.URL.Query()
-		if q.Get("start") != "2026-11-01T00:00:00Z" || q.Get("end") != "2026-11-07T23:59:59Z" {
+		if q.Get("start") != "2026-11-01T00:00:00Z" || q.Get("end") != "2026-11-07T23:59:59Z" || q.Get("path_by_name") != "" || q.Get("include_paths") != "" {
 			t.Errorf("%s query %s", r.URL.Path, r.URL.RawQuery)
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -99,11 +99,11 @@ func TestStatsQuery(t *testing.T) {
 
 	c := &Client{HTTP: srv.Client()}
 	ctx := context.Background()
-	total, err := c.Total(ctx, srv.URL, token, "2026-11-01T00:00:00Z", "2026-11-07T23:59:59Z")
+	total, err := c.Total(ctx, srv.URL, token, "2026-11-01T00:00:00Z", "2026-11-07T23:59:59Z", "")
 	if err != nil || total.Total != 12 || total.TotalEvents != 2 {
 		t.Fatalf("total %+v err %v", total, err)
 	}
-	hits, err := c.Hits(ctx, srv.URL, token, "2026-11-01T00:00:00Z", "2026-11-07T23:59:59Z", 3)
+	hits, err := c.Hits(ctx, srv.URL, token, "2026-11-01T00:00:00Z", "2026-11-07T23:59:59Z", 3, "")
 	if err != nil || len(hits.Hits) != 1 || !hits.More || hits.Hits[0].Path != "/" {
 		t.Fatalf("hits %+v err %v", hits, err)
 	}
@@ -134,7 +134,7 @@ func TestDailySeriesKeptAsReturned(t *testing.T) {
 
 	c := &Client{HTTP: srv.Client()}
 	ctx := context.Background()
-	total, err := c.Total(ctx, srv.URL, "tok", "2019-08-10T00:00:00Z", "2019-08-11T23:59:59Z")
+	total, err := c.Total(ctx, srv.URL, "tok", "2019-08-10T00:00:00Z", "2019-08-11T23:59:59Z", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestDailySeriesKeptAsReturned(t *testing.T) {
 	if total.Stats[1].Day != "not-a-utc-bucket" || total.Stats[1].Daily != 1 || total.Stats[1].Hourly != nil {
 		t.Fatalf("day1 %+v", total.Stats[1])
 	}
-	hits, err := c.Hits(ctx, srv.URL, "tok", "", "", 10)
+	hits, err := c.Hits(ctx, srv.URL, "tok", "", "", 10, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +173,7 @@ func TestStatPage(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	page, err := (&Client{HTTP: srv.Client()}).StatPage(context.Background(), srv.URL, token, "browsers", "2026-11-01T00:00:00Z", "2026-11-07T23:59:59Z", 4)
+	page, err := (&Client{HTTP: srv.Client()}).StatPage(context.Background(), srv.URL, token, "browsers", "2026-11-01T00:00:00Z", "2026-11-07T23:59:59Z", 4, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,6 +288,55 @@ func TestRateLimitMissingResetWaits(t *testing.T) {
 	}
 	if time.Since(start) < 20*time.Millisecond {
 		t.Fatal("did not wait for a missing reset header")
+	}
+}
+
+func TestPathFilterAndPathRefs(t *testing.T) {
+	const path = "/posts/hello%20world"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch r.URL.Path {
+		case "/api/v0/stats/total", "/api/v0/stats/hits", "/api/v0/stats/browsers":
+			if q.Get("path_by_name") != "true" || q.Get("include_paths") != path {
+				t.Errorf("%s query %s", r.URL.Path, r.URL.RawQuery)
+			}
+			if r.URL.Path == "/api/v0/stats/hits" && q.Get("limit") != "5" {
+				t.Errorf("limit %s", q.Get("limit"))
+			}
+			switch r.URL.Path {
+			case "/api/v0/stats/total":
+				io.WriteString(w, `{"total":1,"total_events":0,"total_utc":1}`)
+			case "/api/v0/stats/hits":
+				io.WriteString(w, `{"hits":[{"count":1,"path_id":42,"path":"/posts/hello%20world"}],"more":false}`)
+			default:
+				io.WriteString(w, `{"stats":[{"id":"Firefox","name":"Firefox","count":1}],"more":false}`)
+			}
+		case "/api/v0/stats/hits/42":
+			if q.Get("start") != "2026-11-01T00:00:00Z" || q.Get("limit") != "5" || q.Get("include_paths") != "" {
+				t.Errorf("refs query %s", r.URL.RawQuery)
+			}
+			io.WriteString(w, `{"refs":[{"name":"News","count":1,"ref_scheme":"o"}],"more":true}`)
+		default:
+			t.Errorf("unexpected %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	c := &Client{HTTP: srv.Client()}
+	ctx := context.Background()
+	if _, err := c.Total(ctx, srv.URL, "tok", "2026-11-01T00:00:00Z", "", path); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := c.Hits(ctx, srv.URL, "tok", "2026-11-01T00:00:00Z", "", 5, path)
+	if err != nil || len(hits.Hits) != 1 || hits.Hits[0].Path != path {
+		t.Fatalf("hits %+v err %v", hits, err)
+	}
+	page, err := c.StatPage(ctx, srv.URL, "tok", "browsers", "2026-11-01T00:00:00Z", "", 5, path)
+	if err != nil || len(page.Stats) != 1 || page.Stats[0].ID != "Firefox" {
+		t.Fatalf("page %+v err %v", page, err)
+	}
+	refs, err := c.PathRefs(ctx, srv.URL, "tok", hits.Hits[0].PathID, "2026-11-01T00:00:00Z", "", 5)
+	if err != nil || !refs.More || len(refs.Stats) != 1 || refs.Stats[0].Name != "News" || refs.Stats[0].RefScheme != "o" {
+		t.Fatalf("refs %+v err %v", refs, err)
 	}
 }
 

@@ -588,6 +588,123 @@ func TestStatsRateLimit(t *testing.T) {
 	}
 }
 
+func TestStatsPathFilter(t *testing.T) {
+	const path = "/posts/hello"
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		q := r.URL.Query()
+		switch r.URL.Path {
+		case "/api/v0/stats/total", "/api/v0/stats/hits", "/api/v0/stats/browsers":
+			if q.Get("path_by_name") != "true" || q.Get("include_paths") != path || q.Get("start") != "2026-11-01T00:00:00Z" {
+				t.Errorf("%s query %s", r.URL.Path, r.URL.RawQuery)
+			}
+		}
+		switch r.URL.Path {
+		case "/api/v0/stats/total":
+			ioWrite(w, `{"total":2,"total_events":0,"total_utc":2}`)
+		case "/api/v0/stats/hits":
+			if q.Get("limit") != "4" {
+				t.Errorf("hits limit %s", q.Get("limit"))
+			}
+			ioWrite(w, `{"hits":[{"count":2,"path_id":42,"path":"/posts/hello","title":"Hello"}],"more":false}`)
+		case "/api/v0/stats/hits/42":
+			if q.Get("limit") != "4" || q.Get("end") != "2026-11-07T23:59:59Z" {
+				t.Errorf("path refs %s", r.URL.RawQuery)
+			}
+			ioWrite(w, `{"refs":[{"name":"News","count":2,"ref_scheme":"o"}],"more":false}`)
+		case "/api/v0/stats/browsers":
+			ioWrite(w, `{"stats":[{"id":"Firefox","name":"Firefox","count":2}],"more":false}`)
+		case "/api/v0/stats/toprefs":
+			t.Errorf("site-wide toprefs was requested")
+			http.NotFound(w, r)
+		default:
+			t.Errorf("unexpected %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--json", "--url", srv.URL, "stats", "blog", "--from", "2026-11-01", "--to", "2026-11-07", "--top", "4", "--path", path, "--with", "browsers")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	want := []string{"/api/v0/stats/total", "/api/v0/stats/hits", "/api/v0/stats/hits/42", "/api/v0/stats/browsers"}
+	if strings.Join(paths, ",") != strings.Join(want, ",") {
+		t.Fatalf("paths %v", paths)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(out)
+	}
+	if _, ok := doc["refs"]; ok {
+		t.Fatal("added a refs key")
+	}
+	refs, _ := doc["referrers"].([]any)
+	if len(refs) != 1 {
+		t.Fatalf("referrers %#v", doc["referrers"])
+	}
+	ref, _ := refs[0].(map[string]any)
+	if ref["name"] != "News" || ref["count"] != float64(2) || ref["ref_scheme"] != "o" {
+		t.Fatalf("ref %#v", ref)
+	}
+	breakdowns, _ := doc["breakdowns"].(map[string]any)
+	browsers, _ := breakdowns["browsers"].(map[string]any)
+	rows, _ := browsers["rows"].([]any)
+	if len(rows) != 1 {
+		t.Fatalf("browsers %#v", browsers)
+	}
+
+	code, out, errOut = run(t, nil, "--help")
+	if code != 0 || !strings.Contains(out, "match the path field") {
+		t.Fatalf("help code=%d out=%s err=%s", code, out, errOut)
+	}
+}
+
+func TestStatsPathEmpty(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		switch r.URL.Path {
+		case "/api/v0/stats/total":
+			ioWrite(w, `{"total":0,"total_events":0,"total_utc":0}`)
+		case "/api/v0/stats/hits":
+			ioWrite(w, `{"hits":[],"total":0,"more":false}`)
+		default:
+			t.Errorf("unexpected %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--json", "--url", srv.URL, "stats", "blog", "--path", "/posts/missing")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if strings.Join(paths, ",") != "/api/v0/stats/total,/api/v0/stats/hits" {
+		t.Fatalf("paths %v", paths)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(out)
+	}
+	refs, _ := doc["referrers"].([]any)
+	pages, _ := doc["pages"].([]any)
+	if len(refs) != 0 || len(pages) != 0 || doc["total"] != float64(0) {
+		t.Fatalf("doc %#v", doc)
+	}
+	if _, ok := doc["path_id"]; ok {
+		t.Fatal("invented a path_id")
+	}
+
+	code, _, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "stats", "blog", "--path", "")
+	if code != exitUsage {
+		t.Fatalf("empty path code=%d err=%s", code, errOut)
+	}
+	code, _, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "sites", "--path", "/x", "--url", "https://blog.goatcounter.com")
+	if code != exitUsage {
+		t.Fatalf("sites path code=%d err=%s", code, errOut)
+	}
+}
+
 func TestExportRoundTrip(t *testing.T) {
 	const csv = "2,Path,Title\n/,Home\n"
 	exportPollInterval = 0
