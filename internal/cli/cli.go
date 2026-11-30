@@ -76,7 +76,7 @@ func Run(args []string, environ []string, stdout, stderr io.Writer) int {
 	switch opts.Command {
 	case "snippet":
 		err = cmdSnippet(opts, stdout)
-	case "sites", "site", "stats", "export":
+	case "sites", "site", "stats", "export", "whoami":
 		if cfg.Token == "" {
 			err = authErrf("no API token; set GOATCOUNTER_TOKEN or token= in %s (mode 0600)", cfg.Path)
 			break
@@ -88,6 +88,8 @@ func Run(args []string, environ []string, stdout, stderr io.Writer) int {
 		switch opts.Command {
 		case "sites":
 			err = cmdSites(client, opts, cfg.Token, stdout)
+		case "whoami":
+			err = cmdWhoami(client, opts, cfg.Token, stdout)
 		case "site":
 			err = cmdSiteCreate(client, opts, cfg.Token, stdout)
 		case "stats":
@@ -266,6 +268,13 @@ func validateCommand(opts options) error {
 		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
 			return usageErrf("sites accepts only --json and --url")
 		}
+	case "whoami":
+		if len(opts.Args) != 0 {
+			return usageErrf("whoami takes no arguments")
+		}
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.Path != "" || opts.With != "" {
+			return usageErrf("whoami accepts only --json and --url")
+		}
 	case "site":
 		if len(opts.Args) < 1 || opts.Args[0] != "create" {
 			return usageErrf("usage: gcli site create <code> [--link-domain URL]")
@@ -424,6 +433,76 @@ func cmdSites(client *api.Client, opts options, token string, stdout io.Writer) 
 		fmt.Fprintf(stdout, "%d\t%s\t%s\t%s\n", row.ID, row.Code, row.Dashboard, row.LinkDomain)
 	}
 	return nil
+}
+
+func cmdWhoami(client *api.Client, opts options, token string, stdout io.Writer) error {
+	base, err := resolveBase("", opts)
+	if err != nil {
+		return err
+	}
+	info, err := client.Me(context.Background(), base, token)
+	if err != nil {
+		return err
+	}
+	perms := permissionList(info.Permissions)
+	if opts.JSON {
+		return writeJSON(stdout, map[string]any{
+			"name":        info.Name,
+			"sites":       info.Sites,
+			"permissions": perms,
+		})
+	}
+	fmt.Fprintf(stdout, "name: %s\n", info.Name)
+	if len(info.Sites) == 0 {
+		fmt.Fprintln(stdout, "sites:")
+	} else {
+		fmt.Fprintf(stdout, "sites: %s\n", formatSiteIDs(info.Sites))
+	}
+	for _, p := range perms {
+		fmt.Fprintln(stdout, p)
+	}
+	return nil
+}
+
+// permissionList decodes GoatCounter's permission bitfield.
+// Named bits stay in FormatPermissions order. Any other set bit is appended
+// as its integer value, lowest bit first.
+func permissionList(bits uint64) []any {
+	known := [...]struct {
+		bit  uint64
+		name string
+	}{
+		{1 << 1, "count"},
+		{1 << 2, "export"},
+		{1 << 3, "site-read"},
+		{1 << 4, "site-create"},
+		{1 << 5, "site-update"},
+		{1 << 6, "stats"},
+	}
+	out := make([]any, 0)
+	var mask uint64
+	for _, k := range known {
+		mask |= k.bit
+		if bits&k.bit != 0 {
+			out = append(out, k.name)
+		}
+	}
+	unknown := bits &^ mask
+	for i := 0; i < 64; i++ {
+		bit := uint64(1) << i
+		if unknown&bit != 0 {
+			out = append(out, bit)
+		}
+	}
+	return out
+}
+
+func formatSiteIDs(ids []int64) string {
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = strconv.FormatInt(id, 10)
+	}
+	return strings.Join(parts, ", ")
 }
 
 func cmdSiteCreate(client *api.Client, opts options, token string, stdout io.Writer) error {
@@ -1088,6 +1167,11 @@ Commands:
       List sites on the account. Requires --url or url= in the config file,
       because the API is served by an existing site (or a self-hosted origin).
 
+  whoami
+      Show the API token's name, the site ids on that token, and its
+      permissions. Requires --url or url= in the config file, same as sites.
+      Does not print the account email.
+
   site create <code> [--link-domain URL]
       Create a site on goatcounter.com. <code> becomes <code>.goatcounter.com.
       --link-domain is the site you are tracking, for example https://example.com.
@@ -1142,7 +1226,7 @@ The file must be mode 0600 on Unix. Optional url= in that file is used when
 Host selection:
   --url, then url= in the config file, then https://<code>.goatcounter.com.
   On goatcounter.com with more than one site, leave url unset and pass --url
-  only for "sites" and "site create". A config url is for a self-hosted origin
+  only for "sites", "site create", and "whoami". A config url is for a self-hosted origin
   or a single site you always call.
 
 Exit codes:

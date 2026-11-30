@@ -1196,6 +1196,130 @@ func TestHostedStatsUseCodeWhenURLUnset(t *testing.T) {
 	}
 }
 
+func TestWhoami(t *testing.T) {
+	const email = "person@example.com"
+	const secret = "super-secret-token-value"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v0/me" {
+			t.Errorf("%s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer "+secret {
+			t.Errorf("auth %q", r.Header.Get("Authorization"))
+		}
+		// 2|4|8|16|32|64|1|128 = 255: every named permission, plus unknown bits 1 and 128.
+		ioWrite(w, `{
+			"user": {"id": 7, "email": "`+email+`", "email_verified": true},
+			"token": {"name": "ci", "permissions": 255, "sites": [4, 9], "token": "`+secret+`"}
+		}`)
+	}))
+	defer srv.Close()
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=" + secret}, "--json", "--url", srv.URL, "whoami")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if strings.Contains(out+errOut, email) || strings.Contains(out+errOut, secret) || strings.Contains(out, "email") {
+		t.Fatalf("leaked user or token secret\nout %s\nerr %s", out, errOut)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(out)
+	}
+	if len(doc) != 3 || doc["name"] != "ci" {
+		t.Fatalf("doc %+v", doc)
+	}
+	sites, _ := doc["sites"].([]any)
+	if len(sites) != 2 || sites[0] != float64(4) || sites[1] != float64(9) {
+		t.Fatalf("sites %+v", doc["sites"])
+	}
+	perms, _ := doc["permissions"].([]any)
+	want := []any{"count", "export", "site-read", "site-create", "site-update", "stats", float64(1), float64(128)}
+	if len(perms) != len(want) {
+		t.Fatalf("permissions %+v", perms)
+	}
+	for i := range want {
+		if perms[i] != want[i] {
+			t.Fatalf("permissions %+v", perms)
+		}
+	}
+
+	code, out, errOut = run(t, []string{"GOATCOUNTER_TOKEN=" + secret}, "--url", srv.URL, "whoami")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if strings.Contains(out+errOut, email) || strings.Contains(out+errOut, secret) {
+		t.Fatalf("text leaked\nout %s\nerr %s", out, errOut)
+	}
+	gotLines := strings.Split(strings.TrimSpace(out), "\n")
+	wantLines := []string{"name: ci", "sites: 4, 9", "count", "export", "site-read", "site-create", "site-update", "stats", "1", "128"}
+	if strings.Join(gotLines, "\n") != strings.Join(wantLines, "\n") {
+		t.Fatalf("text %q", out)
+	}
+}
+
+func TestWhoamiAuthAndOrigin(t *testing.T) {
+	code, _, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "whoami")
+	if code != exitUsage || !strings.Contains(errOut, "--url") {
+		t.Fatalf("missing url code=%d err=%s", code, errOut)
+	}
+	code, _, errOut = run(t, nil, "--url", "http://127.0.0.1:1", "whoami")
+	if code != exitAuth {
+		t.Fatalf("missing token code=%d err=%s", code, errOut)
+	}
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+			ioWrite(w, `{"error":"nope"}`)
+		}))
+		code, _, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "whoami")
+		srv.Close()
+		if code != exitAuth {
+			t.Fatalf("status %d code=%d err=%s", status, code, errOut)
+		}
+	}
+	code, _, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", "http://127.0.0.1:1", "whoami", "blog")
+	if code != exitUsage {
+		t.Fatalf("arg code=%d err=%s", code, errOut)
+	}
+	code, out, errOut := run(t, nil, "--help")
+	if code != 0 || !strings.Contains(out, "whoami") {
+		t.Fatalf("help code=%d out=%s err=%s", code, out, errOut)
+	}
+
+	home := t.TempDir()
+	path, err := config.Path(runtime.GOOS, func(k string) string {
+		if k == "HOME" || k == "APPDATA" {
+			return home
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var saw bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		saw = true
+		ioWrite(w, `{"token":{"name":"file","permissions":2,"sites":[]}}`)
+	}))
+	defer srv.Close()
+	if err := os.WriteFile(path, []byte("token=from-file\nurl="+srv.URL+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut = run(t, []string{"HOME=" + home, "APPDATA=" + home, "GOATCOUNTER_TOKEN=from-env"}, "--json", "whoami")
+	if code != 0 || !saw {
+		t.Fatalf("config url code=%d out=%s err=%s", code, out, errOut)
+	}
+	if !strings.Contains(out, `"name": "file"`) || !strings.Contains(out, `"permissions": [`) || !strings.Contains(out, "count") {
+		t.Fatalf("out %s", out)
+	}
+	if strings.Contains(out, "null") {
+		t.Fatalf("null sites %s", out)
+	}
+}
+
 func TestConfigURLUsedForSites(t *testing.T) {
 	home := t.TempDir()
 	path, err := config.Path(runtime.GOOS, func(k string) string {
