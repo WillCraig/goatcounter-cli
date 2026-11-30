@@ -53,4 +53,10 @@ Use the last 7 days unless the user names a range. Summarize only fields in the 
 gcli --json export <code> --out hits.csv
 ```
 
-This writes a CSV of individual pageviews. GoatCounter only includes those rows when the site has individual pageview collection turned on, and a new export can be started about once an hour. Do not commit the CSV. It can contain session ids and referrer URLs.
+This writes a CSV of individual pageviews. GoatCounter only includes those rows when the site has individual pageview collection turned on, and a new export can be started about once an hour. The JSON includes `last_hit_id` when the API sends it. If the command times out, resume that id instead of starting another export:
+
+```sh
+gcli --json export <code> --id N --out hits.csv
+```
+
+`--start-from-hit-id` starts a new export from a previous `last_hit_id`. Do not combine it with `--id`. If the file has been deleted, say so and stop; do not start a replacement unless asked. Do not commit the CSV. It can contain session ids and referrer URLs.

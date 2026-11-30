@@ -2,6 +2,7 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -21,6 +22,10 @@ import (
 var rateLimitMissingWait = time.Second
 
 const rateLimitMaxReset = 30
+
+// MaxBodyBytes is the cap for a JSON API body and for a CSV embedded in
+// --json. A streamed export download does not use it. Tests may lower it.
+var MaxBodyBytes int64 = 32 << 20
 
 const defaultUserAgent = "gcli"
 
@@ -276,10 +281,17 @@ func (c *Client) TopRefs(ctx context.Context, base, token, start, end string, li
 	return out, nil
 }
 
+type exportCreateBody struct {
+	Format         string `json:"format"`
+	StartFromHitID int64  `json:"start_from_hit_id,omitempty"`
+}
+
 // StartExport calls POST /api/v0/export with format csv.
-func (c *Client) StartExport(ctx context.Context, base, token string) (Export, error) {
+// startFromHitID is sent only when it is greater than zero.
+func (c *Client) StartExport(ctx context.Context, base, token string, startFromHitID int64) (Export, error) {
 	var out Export
-	err := c.sendJSON(ctx, http.MethodPost, base, token, "/api/v0/export", nil, map[string]string{"format": "csv"}, &out, http.StatusAccepted, http.StatusOK)
+	body := exportCreateBody{Format: "csv", StartFromHitID: startFromHitID}
+	err := c.sendJSON(ctx, http.MethodPost, base, token, "/api/v0/export", nil, body, &out, http.StatusAccepted, http.StatusOK)
 	if err != nil {
 		return Export{}, err
 	}
@@ -296,26 +308,71 @@ func (c *Client) GetExport(ctx context.Context, base, token string, id int64) (E
 	return out, nil
 }
 
-// DownloadExport calls GET /api/v0/export/{id}/download.
-// A 202 means the file is still being generated. On 200 the body is CSV,
-// gunzipped when the payload is gzip (GoatCounter serves the file that way).
+// ExportGoneError means the export file is no longer on the server.
+type ExportGoneError struct {
+	ID     int64
+	Detail string
+}
+
+func (e *ExportGoneError) Error() string {
+	return fmt.Sprintf("export %d file is gone: %s", e.ID, e.Detail)
+}
+
+// DownloadExport calls GET /api/v0/export/{id}/download and returns the CSV.
+// A 202 means the file is still being generated. The body is gunzipped when
+// GoatCounter serves gzip, and the result is capped at MaxBodyBytes.
 func (c *Client) DownloadExport(ctx context.Context, base, token string, id int64) (csv []byte, pending bool, err error) {
-	path := "/api/v0/export/" + strconv.FormatInt(id, 10) + "/download"
-	status, body, ctype, err := c.do(ctx, http.MethodGet, base, token, path, nil)
-	if err != nil {
-		return nil, false, err
+	rc, pending, err := c.OpenExport(ctx, base, token, id)
+	if err != nil || pending {
+		return nil, pending, err
 	}
-	if status == http.StatusAccepted {
-		return nil, true, nil
-	}
-	if status != http.StatusOK {
-		return nil, false, &StatusError{Status: status, Method: http.MethodGet, Path: path, Msg: formatAPIError(status, body)}
-	}
-	plain, err := maybeGunzip(body, ctype)
+	defer rc.Close()
+	plain, err := readLimited(rc, MaxBodyBytes)
 	if err != nil {
 		return nil, false, fmt.Errorf("export %d: %w", id, err)
 	}
 	return plain, false, nil
+}
+
+// OpenExport calls GET /api/v0/export/{id}/download and returns a reader for
+// the decompressed CSV. pending is true on 202 and rc is nil. The caller
+// must Close rc. This reader is not capped at MaxBodyBytes. When ctx has a
+// deadline longer than the client's Timeout, the request uses that deadline
+// so a short client timeout does not cut the download off.
+func (c *Client) OpenExport(ctx context.Context, base, token string, id int64) (rc io.ReadCloser, pending bool, err error) {
+	path := "/api/v0/export/" + strconv.FormatInt(id, 10) + "/download"
+	status, body, ctype, err := c.exchange(ctx, http.MethodGet, base, token, path, nil, httpClientForDeadline(c.http(), ctx))
+	if err != nil {
+		return nil, false, err
+	}
+	if status == http.StatusAccepted {
+		discardClose(body)
+		return nil, true, nil
+	}
+	if status != http.StatusOK {
+		raw, _ := readSome(body, MaxBodyBytes)
+		msg := formatAPIError(status, raw)
+		if exportFileGone(status, msg) {
+			return nil, false, &ExportGoneError{ID: id, Detail: msg}
+		}
+		return nil, false, &StatusError{Status: status, Method: http.MethodGet, Path: path, Msg: msg}
+	}
+	plain, err := decompressExport(body, ctype)
+	if err != nil {
+		return nil, false, fmt.Errorf("export %d: %w", id, err)
+	}
+	return plain, false, nil
+}
+
+func exportFileGone(status int, msg string) bool {
+	if status == http.StatusGone {
+		return true
+	}
+	if status != http.StatusBadRequest && status != http.StatusNotFound {
+		return false
+	}
+	low := strings.ToLower(msg)
+	return strings.Contains(low, "deleted") || strings.Contains(low, "no such file") || strings.Contains(low, "not exist")
 }
 
 func setRange(q url.Values, start, end string) {
@@ -366,21 +423,44 @@ func pathWithQuery(path string, q url.Values) string {
 }
 
 func (c *Client) do(ctx context.Context, method, base, token, pathQuery string, body any) (int, []byte, string, error) {
+	status, rc, ctype, err := c.exchange(ctx, method, base, token, pathQuery, body, c.http())
+	if err != nil {
+		return 0, nil, "", err
+	}
+	if rc == nil {
+		return status, nil, ctype, nil
+	}
+	defer rc.Close()
+	raw, err := readLimited(rc, MaxBodyBytes)
+	if err != nil {
+		return 0, nil, "", fmt.Errorf("%s %s: %w", method, pathQuery, err)
+	}
+	return status, raw, ctype, nil
+}
+
+// exchange performs one API call, retrying HTTP 429, and returns the body
+// unread. The caller closes rc.
+func (c *Client) exchange(ctx context.Context, method, base, token, pathQuery string, body any, hc *http.Client) (int, io.ReadCloser, string, error) {
 	const maxRetries = 2
 	for attempt := 0; ; attempt++ {
-		status, raw, ctype, reset, resetSet, err := c.roundTrip(ctx, method, base, token, pathQuery, body)
+		resp, err := c.send(ctx, method, base, token, pathQuery, body, hc)
 		if err != nil {
 			return 0, nil, "", err
 		}
+		status := resp.StatusCode
+		ctype := resp.Header.Get("Content-Type")
 		if status != http.StatusTooManyRequests {
-			return status, raw, ctype, nil
+			return status, resp.Body, ctype, nil
 		}
+		reset, resetSet := parseReset(resp.Header.Get("X-Rate-Limit-Reset"))
 		if resetSet && reset > rateLimitMaxReset {
+			resp.Body.Close()
 			return 0, nil, "", fmt.Errorf("%s %s: rate limit resets in %ds", method, pathQuery, reset)
 		}
 		if attempt >= maxRetries {
-			return status, raw, ctype, nil
+			return status, resp.Body, ctype, nil
 		}
+		discardClose(resp.Body)
 		wait := rateLimitMissingWait
 		if resetSet && reset >= 0 {
 			wait = time.Duration(reset) * time.Second
@@ -391,22 +471,25 @@ func (c *Client) do(ctx context.Context, method, base, token, pathQuery string, 
 	}
 }
 
-func (c *Client) roundTrip(ctx context.Context, method, base, token, pathQuery string, body any) (int, []byte, string, int, bool, error) {
+func (c *Client) send(ctx context.Context, method, base, token, pathQuery string, body any, hc *http.Client) (*http.Response, error) {
+	if hc == nil {
+		hc = c.http()
+	}
 	endpoint, err := endpointURL(base, pathQuery)
 	if err != nil {
-		return 0, nil, "", 0, false, err
+		return nil, err
 	}
 	var rdr io.Reader
 	if body != nil {
 		buf, err := json.Marshal(body)
 		if err != nil {
-			return 0, nil, "", 0, false, err
+			return nil, err
 		}
 		rdr = bytes.NewReader(buf)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, rdr)
 	if err != nil {
-		return 0, nil, "", 0, false, err
+		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
@@ -414,21 +497,24 @@ func (c *Client) roundTrip(ctx context.Context, method, base, token, pathQuery s
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := c.http().Do(req)
-	if err != nil {
-		return 0, nil, "", 0, false, err
+	return hc.Do(req)
+}
+
+func httpClientForDeadline(base *http.Client, ctx context.Context) *http.Client {
+	if base == nil {
+		base = http.DefaultClient
 	}
-	defer resp.Body.Close()
-	const maxBody = 32 << 20
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
-	if err != nil {
-		return 0, nil, "", 0, false, err
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return base
 	}
-	if len(raw) > maxBody {
-		return 0, nil, "", 0, false, fmt.Errorf("%s %s: response is larger than %d bytes", method, pathQuery, maxBody)
+	remain := time.Until(deadline)
+	if remain <= 0 || base.Timeout == 0 || base.Timeout >= remain {
+		return base
 	}
-	reset, resetSet := parseReset(resp.Header.Get("X-Rate-Limit-Reset"))
-	return resp.StatusCode, raw, resp.Header.Get("Content-Type"), reset, resetSet, nil
+	clone := *base
+	clone.Timeout = remain
+	return &clone
 }
 
 func parseReset(raw string) (int, bool) {
@@ -517,26 +603,77 @@ func sortStrings(s []string) {
 	}
 }
 
-func maybeGunzip(body []byte, contentType string) ([]byte, error) {
-	gzipType := strings.Contains(strings.ToLower(contentType), "gzip")
-	gzipMagic := len(body) >= 2 && body[0] == 0x1f && body[1] == 0x8b
-	if !gzipType && !gzipMagic {
-		return body, nil
+func readLimited(r io.Reader, max int64) ([]byte, error) {
+	if max < 0 {
+		max = 0
 	}
-	zr, err := gzip.NewReader(bytes.NewReader(body))
+	out, err := io.ReadAll(io.LimitReader(r, max+1))
 	if err != nil {
-		return nil, fmt.Errorf("gzip: %w", err)
+		return nil, err
 	}
-	defer zr.Close()
-	const maxBody = 32 << 20
-	out, err := io.ReadAll(io.LimitReader(zr, maxBody+1))
-	if err != nil {
-		return nil, fmt.Errorf("gzip: %w", err)
-	}
-	if len(out) > maxBody {
-		return nil, fmt.Errorf("gzip: decompressed export is larger than %d bytes", maxBody)
+	if int64(len(out)) > max {
+		return nil, fmt.Errorf("response is larger than %d bytes", max)
 	}
 	return out, nil
+}
+
+func readSome(rc io.ReadCloser, max int64) ([]byte, error) {
+	if rc == nil {
+		return nil, nil
+	}
+	defer rc.Close()
+	out, err := readLimited(rc, max)
+	if err != nil {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func discardClose(rc io.ReadCloser) {
+	if rc == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(rc, MaxBodyBytes))
+	rc.Close()
+}
+
+func decompressExport(body io.ReadCloser, contentType string) (io.ReadCloser, error) {
+	br := bufio.NewReader(body)
+	magic, _ := br.Peek(2)
+	gzipType := strings.Contains(strings.ToLower(contentType), "gzip")
+	gzipMagic := len(magic) >= 2 && magic[0] == 0x1f && magic[1] == 0x8b
+	if !gzipType && !gzipMagic {
+		return &bodyReader{Reader: br, closer: body}, nil
+	}
+	zr, err := gzip.NewReader(br)
+	if err != nil {
+		body.Close()
+		return nil, fmt.Errorf("gzip: %w", err)
+	}
+	return &gzipBody{zr: zr, body: body}, nil
+}
+
+type bodyReader struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (b *bodyReader) Close() error { return b.closer.Close() }
+
+type gzipBody struct {
+	zr   *gzip.Reader
+	body io.Closer
+}
+
+func (g *gzipBody) Read(p []byte) (int, error) { return g.zr.Read(p) }
+
+func (g *gzipBody) Close() error {
+	err := g.zr.Close()
+	err2 := g.body.Close()
+	if err != nil {
+		return err
+	}
+	return err2
 }
 
 // Finished reports whether the export has a non-empty finished_at.
