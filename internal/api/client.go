@@ -16,6 +16,12 @@ import (
 	"time"
 )
 
+// rateLimitMissingWait is how long to sleep on HTTP 429 when
+// X-Rate-Limit-Reset is absent. Tests shorten it.
+var rateLimitMissingWait = time.Second
+
+const rateLimitMaxReset = 30
+
 const defaultUserAgent = "gcli"
 
 // StatusError is an HTTP response that is not a successful API call.
@@ -89,6 +95,19 @@ type HitsPage struct {
 type RefsPage struct {
 	Stats []Ref `json:"stats"`
 	More  bool  `json:"more"`
+}
+
+// HitStat is one row from /api/v0/stats/{page}.
+type HitStat struct {
+	ID    string `json:"id,omitempty"`
+	Name  string `json:"name"`
+	Count int    `json:"count"`
+}
+
+// StatPage is the /api/v0/stats/{page} payload the CLI keeps.
+type StatPage struct {
+	Stats []HitStat `json:"stats"`
+	More  bool      `json:"more"`
 }
 
 // Export is the export object returned by the API.
@@ -193,6 +212,24 @@ func (c *Client) TopRefs(ctx context.Context, base, token, start, end string, li
 	return out, nil
 }
 
+// StatPage calls GET /api/v0/stats/{page}.
+func (c *Client) StatPage(ctx context.Context, base, token, page, start, end string, limit int) (StatPage, error) {
+	q := url.Values{}
+	setRange(q, start, end)
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	var out StatPage
+	path := "/api/v0/stats/" + page
+	if err := c.getJSON(ctx, base, token, path, q, &out); err != nil {
+		return StatPage{}, err
+	}
+	if out.Stats == nil {
+		out.Stats = []HitStat{}
+	}
+	return out, nil
+}
+
 // StartExport calls POST /api/v0/export with format csv.
 func (c *Client) StartExport(ctx context.Context, base, token string) (Export, error) {
 	var out Export
@@ -275,21 +312,47 @@ func pathWithQuery(path string, q url.Values) string {
 }
 
 func (c *Client) do(ctx context.Context, method, base, token, pathQuery string, body any) (int, []byte, string, error) {
+	const maxRetries = 2
+	for attempt := 0; ; attempt++ {
+		status, raw, ctype, reset, resetSet, err := c.roundTrip(ctx, method, base, token, pathQuery, body)
+		if err != nil {
+			return 0, nil, "", err
+		}
+		if status != http.StatusTooManyRequests {
+			return status, raw, ctype, nil
+		}
+		if resetSet && reset > rateLimitMaxReset {
+			return 0, nil, "", fmt.Errorf("%s %s: rate limit resets in %ds", method, pathQuery, reset)
+		}
+		if attempt >= maxRetries {
+			return status, raw, ctype, nil
+		}
+		wait := rateLimitMissingWait
+		if resetSet && reset >= 0 {
+			wait = time.Duration(reset) * time.Second
+		}
+		if err := sleepCtx(ctx, wait); err != nil {
+			return 0, nil, "", err
+		}
+	}
+}
+
+func (c *Client) roundTrip(ctx context.Context, method, base, token, pathQuery string, body any) (int, []byte, string, int, bool, error) {
 	endpoint, err := endpointURL(base, pathQuery)
 	if err != nil {
-		return 0, nil, "", err
+		return 0, nil, "", 0, false, err
 	}
 	var rdr io.Reader
 	if body != nil {
 		buf, err := json.Marshal(body)
 		if err != nil {
-			return 0, nil, "", err
+			return 0, nil, "", 0, false, err
 		}
 		rdr = bytes.NewReader(buf)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, rdr)
 	if err != nil {
-		return 0, nil, "", err
+		return 0, nil, "", 0, false, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
@@ -299,18 +362,45 @@ func (c *Client) do(ctx context.Context, method, base, token, pathQuery string, 
 	}
 	resp, err := c.http().Do(req)
 	if err != nil {
-		return 0, nil, "", err
+		return 0, nil, "", 0, false, err
 	}
 	defer resp.Body.Close()
 	const maxBody = 32 << 20
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
-		return 0, nil, "", err
+		return 0, nil, "", 0, false, err
 	}
 	if len(raw) > maxBody {
-		return 0, nil, "", fmt.Errorf("%s %s: response is larger than %d bytes", method, pathQuery, maxBody)
+		return 0, nil, "", 0, false, fmt.Errorf("%s %s: response is larger than %d bytes", method, pathQuery, maxBody)
 	}
-	return resp.StatusCode, raw, resp.Header.Get("Content-Type"), nil
+	reset, resetSet := parseReset(resp.Header.Get("X-Rate-Limit-Reset"))
+	return resp.StatusCode, raw, resp.Header.Get("Content-Type"), reset, resetSet, nil
+}
+
+func parseReset(raw string) (int, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, false
+	}
+	secs, err := strconv.Atoi(raw)
+	if err != nil || secs < 0 {
+		return 0, false
+	}
+	return secs, true
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 func endpointURL(base, pathQuery string) (string, error) {

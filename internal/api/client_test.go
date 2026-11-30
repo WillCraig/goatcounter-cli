@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestListSitesAuthAndURL(t *testing.T) {
@@ -151,6 +153,141 @@ func TestDailySeriesKeptAsReturned(t *testing.T) {
 	}
 	if len(hits.Hits) != 1 || hits.Hits[0].Max != 3 || len(hits.Hits[0].Stats) != 1 || hits.Hits[0].Stats[0].Day != "2019-08-10" {
 		t.Fatalf("hits %+v", hits)
+	}
+}
+
+func TestStatPage(t *testing.T) {
+	const token = "tok-stats-page"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			t.Errorf("auth %q", r.Header.Get("Authorization"))
+		}
+		if r.URL.Path != "/api/v0/stats/browsers" {
+			t.Errorf("path %s", r.URL.Path)
+		}
+		q := r.URL.Query()
+		if q.Get("start") != "2026-11-01T00:00:00Z" || q.Get("end") != "2026-11-07T23:59:59Z" || q.Get("limit") != "4" {
+			t.Errorf("query %s", r.URL.RawQuery)
+		}
+		io.WriteString(w, `{"stats":[{"id":"Firefox","name":"Firefox","count":4},{"name":"Unknown","count":1}],"more":true}`)
+	}))
+	defer srv.Close()
+
+	page, err := (&Client{HTTP: srv.Client()}).StatPage(context.Background(), srv.URL, token, "browsers", "2026-11-01T00:00:00Z", "2026-11-07T23:59:59Z", 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !page.More || len(page.Stats) != 2 || page.Stats[0].ID != "Firefox" || page.Stats[1].ID != "" || page.Stats[1].Name != "Unknown" {
+		t.Fatalf("page %+v", page)
+	}
+}
+
+func TestRateLimitRetries(t *testing.T) {
+	prev := rateLimitMissingWait
+	rateLimitMissingWait = 0
+	t.Cleanup(func() { rateLimitMissingWait = prev })
+
+	var calls int
+	var mu sync.Mutex
+	var inflight int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		inflight++
+		if inflight > 1 {
+			t.Errorf("overlapping requests")
+		}
+		calls++
+		n := calls
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			inflight--
+			mu.Unlock()
+		}()
+		if n < 3 {
+			w.Header().Set("X-Rate-Limit-Reset", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			io.WriteString(w, `{"error":"slow down"}`)
+			return
+		}
+		io.WriteString(w, `{"sites":[]}`)
+	}))
+	defer srv.Close()
+
+	sites, err := (&Client{HTTP: srv.Client()}).ListSites(context.Background(), srv.URL, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sites) != 0 || calls != 3 {
+		t.Fatalf("sites=%d calls=%d", len(sites), calls)
+	}
+}
+
+func TestRateLimitGivesUpAfterTwoRetries(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("X-Rate-Limit-Reset", "0")
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, `{"error":"slow down"}`)
+	}))
+	defer srv.Close()
+	_, err := (&Client{HTTP: srv.Client()}).ListSites(context.Background(), srv.URL, "tok")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	var se *StatusError
+	if !asStatus(err, &se) || se.Status != http.StatusTooManyRequests {
+		t.Fatalf("err %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("calls %d", calls)
+	}
+}
+
+func TestRateLimitResetTooLong(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("X-Rate-Limit-Reset", "45")
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, `{"error":"slow down"}`)
+	}))
+	defer srv.Close()
+	_, err := (&Client{HTTP: srv.Client()}).GetExport(context.Background(), srv.URL, "tok", 9)
+	if err == nil || !strings.Contains(err.Error(), "45") {
+		t.Fatalf("err %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls %d", calls)
+	}
+}
+
+func TestRateLimitMissingResetWaits(t *testing.T) {
+	prev := rateLimitMissingWait
+	rateLimitMissingWait = 20 * time.Millisecond
+	t.Cleanup(func() { rateLimitMissingWait = prev })
+
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			io.WriteString(w, `{"error":"slow down"}`)
+			return
+		}
+		io.WriteString(w, `{"sites":[]}`)
+	}))
+	defer srv.Close()
+	start := time.Now()
+	if _, err := (&Client{HTTP: srv.Client()}).ListSites(context.Background(), srv.URL, "tok"); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("calls %d", calls)
+	}
+	if time.Since(start) < 20*time.Millisecond {
+		t.Fatal("did not wait for a missing reset header")
 	}
 }
 
