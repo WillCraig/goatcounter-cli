@@ -154,6 +154,28 @@ func (c *Client) ListSites(ctx context.Context, base, token string) ([]Site, err
 	return out.Sites, nil
 }
 
+// TokenInfo is the API token returned by GET /api/v0/me.
+// The user object, including email, is not kept.
+type TokenInfo struct {
+	Name        string  `json:"name"`
+	Permissions uint64  `json:"permissions"`
+	Sites       []int64 `json:"sites"`
+}
+
+// Me calls GET /api/v0/me and returns the token name, permission bitfield, and site ids.
+func (c *Client) Me(ctx context.Context, base, token string) (TokenInfo, error) {
+	var out struct {
+		Token TokenInfo `json:"token"`
+	}
+	if err := c.getJSON(ctx, base, token, "/api/v0/me", nil, &out); err != nil {
+		return TokenInfo{}, err
+	}
+	if out.Token.Sites == nil {
+		out.Token.Sites = []int64{}
+	}
+	return out.Token, nil
+}
+
 // CreateSite calls PUT /api/v0/sites.
 func (c *Client) CreateSite(ctx context.Context, base, token, code, linkDomain string) (Site, error) {
 	body := map[string]string{"code": code}

@@ -80,7 +80,9 @@ Host selection:
 2. `url=` in the config file
 3. `https://<code>.goatcounter.com` for commands that take a site code
 
-`sites` and `site create` have no code of their own. Point them at an existing site (`--url https://yoursite.goatcounter.com`) or at the self-hosted origin. The API is served by a site, not by `https://goatcounter.com`.
+`sites`, `whoami`, and `site create` have no code of their own. Point them at an existing site (`--url https://yoursite.goatcounter.com`) or at the self-hosted origin. The API is served by a site, not by `https://goatcounter.com`.
+
+`whoami` calls `GET /api/v0/me` and prints the token name, the site ids on that token, and its permissions (`count`, `export`, `site-read`, `site-create`, `site-update`, `stats`, then any other set bit as an integer). The account email and the rest of the user object are left out. 401 and 403 exit 3.
 
 ## Usage
 
@@ -90,6 +92,7 @@ gcli [--json] [--url URL] <command>
 
 ```text
 gcli --url https://yoursite.goatcounter.com sites
+gcli --url https://yoursite.goatcounter.com whoami
 gcli --url https://yoursite.goatcounter.com site create myblog --link-domain https://example.com
 gcli snippet myblog
 gcli stats myblog --from 2026-11-01 --to 2026-11-07 --top 10
