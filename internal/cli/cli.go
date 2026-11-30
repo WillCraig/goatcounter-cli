@@ -111,6 +111,8 @@ type options struct {
 	Top        int
 	TopSet     bool
 	Out        string
+	With       string
+	WithPages  []string
 	Command    string
 	Args       []string
 }
@@ -164,6 +166,16 @@ func parseArgs(args []string) (options, error) {
 			opts.TopSet = true
 		case "out":
 			opts.Out, err = take()
+		case "with":
+			if opts.With != "" {
+				err = usageErrf("--with was set more than once")
+				break
+			}
+			opts.With, err = take()
+			if err != nil {
+				return opts, err
+			}
+			opts.WithPages, err = parseWith(opts.With)
 		default:
 			err = usageErrf("unknown flag --%s", name)
 		}
@@ -212,7 +224,7 @@ func validateCommand(opts options) error {
 		if len(opts.Args) != 0 {
 			return usageErrf("sites takes no arguments")
 		}
-		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" {
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.With != "" {
 			return usageErrf("sites accepts only --json and --url")
 		}
 	case "site":
@@ -230,7 +242,7 @@ func validateCommand(opts options) error {
 				return err
 			}
 		}
-		if opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" {
+		if opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.With != "" {
 			return usageErrf("site create accepts --json, --url, and --link-domain")
 		}
 	case "snippet":
@@ -240,12 +252,12 @@ func validateCommand(opts options) error {
 		if err := checkCode(opts.Args[0]); err != nil {
 			return err
 		}
-		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" {
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.With != "" {
 			return usageErrf("snippet accepts only --json and --url")
 		}
 	case "stats":
 		if len(opts.Args) != 1 {
-			return usageErrf("usage: gcli stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N]")
+			return usageErrf("usage: gcli stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N] [--with LIST]")
 		}
 		if err := checkCode(opts.Args[0]); err != nil {
 			return err
@@ -260,7 +272,7 @@ func validateCommand(opts options) error {
 			return err
 		}
 		if opts.LinkDomain != "" || opts.Out != "" {
-			return usageErrf("stats accepts --json, --url, --from, --to, and --top")
+			return usageErrf("stats accepts --json, --url, --from, --to, --top, and --with")
 		}
 	case "export":
 		if len(opts.Args) != 1 {
@@ -269,13 +281,41 @@ func validateCommand(opts options) error {
 		if err := checkCode(opts.Args[0]); err != nil {
 			return err
 		}
-		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet {
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.With != "" {
 			return usageErrf("export accepts --json, --url, and --out")
 		}
 	default:
 		return usageErrf("unknown command %q", opts.Command)
 	}
 	return nil
+}
+
+func parseWith(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, usageErrf("--with has an empty page name")
+	}
+	allowed := map[string]bool{
+		"browsers": true, "systems": true, "locations": true,
+		"languages": true, "sizes": true, "campaigns": true,
+	}
+	seen := map[string]bool{}
+	var pages []string
+	for _, part := range strings.Split(raw, ",") {
+		name := strings.TrimSpace(part)
+		switch {
+		case name == "":
+			return nil, usageErrf("--with has an empty page name")
+		case name == "toprefs":
+			return nil, usageErrf("--with toprefs is invalid; referrers are already included")
+		case !allowed[name]:
+			return nil, usageErrf("--with page %q is not one of browsers, systems, locations, languages, sizes, campaigns", name)
+		case seen[name]:
+			return nil, usageErrf("--with lists %q more than once", name)
+		}
+		seen[name] = true
+		pages = append(pages, name)
+	}
+	return pages, nil
 }
 
 func checkCode(code string) error {
@@ -413,6 +453,21 @@ func cmdStats(client *api.Client, opts options, token string, stdout io.Writer) 
 	if err != nil {
 		return err
 	}
+	var breakdowns map[string]breakdown
+	if len(opts.WithPages) > 0 {
+		breakdowns = make(map[string]breakdown, len(opts.WithPages))
+		for _, page := range opts.WithPages {
+			got, err := client.StatPage(ctx, base, token, page, start, end, opts.Top)
+			if err != nil {
+				return err
+			}
+			rows := make([]breakdownRow, len(got.Stats))
+			for i, row := range got.Stats {
+				rows[i] = breakdownRow{ID: row.ID, Name: row.Name, Count: row.Count}
+			}
+			breakdowns[page] = breakdown{Rows: rows, More: got.More}
+		}
+	}
 	pages := pagesFrom(hits.Hits)
 	referrers := refs.Stats
 	if referrers == nil {
@@ -431,11 +486,12 @@ func cmdStats(client *api.Client, opts options, token string, stdout io.Writer) 
 		MorePages:     hits.More,
 		Referrers:     referrers,
 		MoreReferrers: refs.More,
+		Breakdowns:    breakdowns,
 	}
 	if opts.JSON {
 		return writeJSON(stdout, out)
 	}
-	writeStatsText(stdout, out)
+	writeStatsText(stdout, out, opts.WithPages)
 	return nil
 }
 
@@ -465,7 +521,7 @@ func pagesFrom(hits []api.Hit) []statsPage {
 	return pages
 }
 
-func writeStatsText(w io.Writer, out statsOut) {
+func writeStatsText(w io.Writer, out statsOut, withPages []string) {
 	fmt.Fprintf(w, "%s  %s\n", out.Code, out.URL)
 	if out.From != "" || out.To != "" {
 		fmt.Fprintf(w, "%s .. %s\n", blank(out.From), blank(out.To))
@@ -496,11 +552,43 @@ func writeStatsText(w io.Writer, out statsOut) {
 		fmt.Fprintln(w, "  (none)")
 	}
 	for _, r := range out.Referrers {
-		fmt.Fprintf(w, "  %7d  %s\n", r.Count, r.Name)
+		fmt.Fprintf(w, "  %7d  %s%s\n", r.Count, r.Name, schemeSuffix(r.RefScheme))
 	}
 	if out.MoreReferrers {
 		fmt.Fprintln(w, "  more referrers exist; raise --top")
 	}
+	for _, page := range withPages {
+		b := out.Breakdowns[page]
+		fmt.Fprintf(w, "\n%s\n", page)
+		if len(b.Rows) == 0 {
+			fmt.Fprintln(w, "  (none)")
+		}
+		for _, row := range b.Rows {
+			name := row.Name
+			if name == "" {
+				name = row.ID
+			}
+			fmt.Fprintf(w, "  %7d  %s%s\n", row.Count, name, percentSuffix(row.Count, out.TotalUTC))
+		}
+		if b.More {
+			fmt.Fprintf(w, "  more %s exist; raise --top\n", page)
+		}
+	}
+}
+
+func schemeSuffix(scheme string) string {
+	if scheme == "" {
+		return ""
+	}
+	return "  " + scheme
+}
+
+func percentSuffix(count, totalUTC int) string {
+	if totalUTC == 0 {
+		return ""
+	}
+	pct := (count*100 + totalUTC/2) / totalUTC
+	return fmt.Sprintf("  %d%%", pct)
 }
 
 func cmdExport(client *api.Client, opts options, token string, stdout, stderr io.Writer) error {
@@ -636,19 +724,31 @@ type statsPage struct {
 	ByDay  []api.DayStat `json:"by_day"`
 }
 
+type breakdownRow struct {
+	ID    string `json:"id,omitempty"`
+	Name  string `json:"name"`
+	Count int    `json:"count"`
+}
+
+type breakdown struct {
+	Rows []breakdownRow `json:"rows"`
+	More bool           `json:"more"`
+}
+
 type statsOut struct {
-	Code          string        `json:"code"`
-	URL           string        `json:"url"`
-	From          string        `json:"from,omitempty"`
-	To            string        `json:"to,omitempty"`
-	Total         int           `json:"total"`
-	TotalEvents   int           `json:"total_events"`
-	TotalUTC      int           `json:"total_utc"`
-	ByDay         []api.DayStat `json:"by_day"`
-	Pages         []statsPage   `json:"pages"`
-	MorePages     bool          `json:"more_pages"`
-	Referrers     []api.Ref     `json:"referrers"`
-	MoreReferrers bool          `json:"more_referrers"`
+	Code          string               `json:"code"`
+	URL           string               `json:"url"`
+	From          string               `json:"from,omitempty"`
+	To            string               `json:"to,omitempty"`
+	Total         int                  `json:"total"`
+	TotalEvents   int                  `json:"total_events"`
+	TotalUTC      int                  `json:"total_utc"`
+	ByDay         []api.DayStat        `json:"by_day"`
+	Pages         []statsPage          `json:"pages"`
+	MorePages     bool                 `json:"more_pages"`
+	Referrers     []api.Ref            `json:"referrers"`
+	MoreReferrers bool                 `json:"more_referrers"`
+	Breakdowns    map[string]breakdown `json:"breakdowns,omitempty"`
 }
 
 func dashboardURL(apiBase, code string, cname *string) string {
@@ -791,7 +891,7 @@ func redact(msg, token string) string {
 
 // valueFlags are flags that consume the next argument.
 var valueFlags = map[string]bool{
-	"url": true, "link-domain": true, "from": true, "to": true, "top": true, "out": true,
+	"url": true, "link-domain": true, "from": true, "to": true, "top": true, "out": true, "with": true,
 }
 
 // splitFlags pulls flags out from anywhere on the command line so
@@ -855,12 +955,15 @@ Commands:
       On goatcounter.com the script is loaded from gc.zgo.at.
       With a self-hosted --url, the script is loaded from that origin.
 
-  stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N]
+  stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N] [--with LIST]
       Total visitors, the daily series, top pages, and top referrers.
       Dates are inclusive UTC days. Omitted dates use the API default
       (about the last 7 days). --top is 1 to 100 and defaults to 10.
       Text prints visitors, events, utc visitors, and one day and daily
       count per line. Hourly counts are included in JSON only.
+      --with is a comma-separated list of browsers, systems, locations,
+      languages, sizes, and campaigns. toprefs is already the referrers
+      section. sizes is printed as the buckets the API returns.
 
   export <code> [--out FILE]
       Start a CSV export, wait until it is ready, and download it.
