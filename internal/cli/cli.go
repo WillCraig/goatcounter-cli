@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -25,8 +26,12 @@ var Version = "dev"
 
 // Export polling defaults. Tests shorten them.
 var (
-	exportPollInterval = api.PollInterval
-	exportPollTimeout  = api.PollTimeout
+	exportPollInterval    = api.PollInterval
+	exportPollTimeout     = api.PollTimeout
+	exportDownloadTimeout = 5 * time.Minute
+	// requestTimeout is the HTTP client timeout for every API call except the
+	// export download, which uses exportDownloadTimeout.
+	requestTimeout = 2 * time.Minute
 )
 
 const (
@@ -100,22 +105,26 @@ func Run(args []string, environ []string, stdout, stderr io.Writer) int {
 }
 
 type options struct {
-	JSON       bool
-	Help       bool
-	Version    bool
-	URL        string
-	ConfigURL  string
-	LinkDomain string
-	From       string
-	To         string
-	Top        int
-	TopSet     bool
-	Out        string
-	Path       string
-	With       string
-	WithPages  []string
-	Command    string
-	Args       []string
+	JSON              bool
+	Help              bool
+	Version           bool
+	URL               string
+	ConfigURL         string
+	LinkDomain        string
+	From              string
+	To                string
+	Top               int
+	TopSet            bool
+	Out               string
+	Path              string
+	With              string
+	WithPages         []string
+	ExportID          int64
+	ExportIDSet       bool
+	StartFromHitID    int64
+	StartFromHitIDSet bool
+	Command           string
+	Args              []string
 }
 
 func parseArgs(args []string) (options, error) {
@@ -167,6 +176,22 @@ func parseArgs(args []string) (options, error) {
 			opts.TopSet = true
 		case "out":
 			opts.Out, err = take()
+		case "id":
+			var raw string
+			raw, err = take()
+			if err != nil {
+				return opts, err
+			}
+			opts.ExportID, err = parsePositiveID("id", raw)
+			opts.ExportIDSet = err == nil
+		case "start-from-hit-id":
+			var raw string
+			raw, err = take()
+			if err != nil {
+				return opts, err
+			}
+			opts.StartFromHitID, err = parsePositiveID("start-from-hit-id", raw)
+			opts.StartFromHitIDSet = err == nil
 		case "path":
 			opts.Path, err = take()
 			if err == nil && opts.Path == "" {
@@ -210,6 +235,14 @@ func parseArgs(args []string) (options, error) {
 	return opts, nil
 }
 
+func parsePositiveID(flag, raw string) (int64, error) {
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < 1 {
+		return 0, usageErrf("--%s must be a positive integer", flag)
+	}
+	return n, nil
+}
+
 func parseBoolFlag(name, value string, hasValue bool) (bool, error) {
 	if !hasValue {
 		return true, nil
@@ -230,7 +263,7 @@ func validateCommand(opts options) error {
 		if len(opts.Args) != 0 {
 			return usageErrf("sites takes no arguments")
 		}
-		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.Path != "" || opts.With != "" {
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
 			return usageErrf("sites accepts only --json and --url")
 		}
 	case "site":
@@ -248,7 +281,7 @@ func validateCommand(opts options) error {
 				return err
 			}
 		}
-		if opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.Path != "" || opts.With != "" {
+		if opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
 			return usageErrf("site create accepts --json, --url, and --link-domain")
 		}
 	case "snippet":
@@ -258,7 +291,7 @@ func validateCommand(opts options) error {
 		if err := checkCode(opts.Args[0]); err != nil {
 			return err
 		}
-		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.Path != "" || opts.With != "" {
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
 			return usageErrf("snippet accepts only --json and --url")
 		}
 	case "stats":
@@ -277,18 +310,21 @@ func validateCommand(opts options) error {
 		if _, err := day(opts.To, true); err != nil {
 			return err
 		}
-		if opts.LinkDomain != "" || opts.Out != "" {
+		if opts.LinkDomain != "" || opts.Out != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
 			return usageErrf("stats accepts --json, --url, --from, --to, --top, --path, and --with")
 		}
 	case "export":
 		if len(opts.Args) != 1 {
-			return usageErrf("usage: gcli export <code> [--out FILE]")
+			return usageErrf("usage: gcli export <code> [--out FILE] [--id N] [--start-from-hit-id N]")
 		}
 		if err := checkCode(opts.Args[0]); err != nil {
 			return err
 		}
+		if opts.ExportIDSet && opts.StartFromHitIDSet {
+			return usageErrf("--id and --start-from-hit-id cannot be used together")
+		}
 		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.Path != "" || opts.With != "" {
-			return usageErrf("export accepts --json, --url, and --out")
+			return usageErrf("export accepts --json, --url, --out, --id, and --start-from-hit-id")
 		}
 	default:
 		return usageErrf("unknown command %q", opts.Command)
@@ -611,46 +647,65 @@ func cmdExport(client *api.Client, opts options, token string, stdout, stderr io
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), exportPollTimeout+2*time.Minute)
-	defer cancel()
-	exp, err := client.StartExport(ctx, base, token)
+	deadline := time.Now().Add(exportPollTimeout)
+	pollCtx, pollCancel := context.WithTimeout(context.Background(), exportPollTimeout+requestTimeout)
+	defer pollCancel()
+
+	var exp api.Export
+	if opts.ExportIDSet {
+		exp, err = client.GetExport(pollCtx, base, token, opts.ExportID)
+	} else {
+		exp, err = client.StartExport(pollCtx, base, token, opts.StartFromHitID)
+	}
 	if err != nil {
 		return err
 	}
 	if exp.ID == 0 {
-		return fmt.Errorf("export response did not include an id")
+		if !opts.ExportIDSet {
+			return fmt.Errorf("export response did not include an id")
+		}
+		exp.ID = opts.ExportID
 	}
-	if !opts.JSON {
+	if !opts.ExportIDSet && !opts.JSON {
 		fmt.Fprintf(stderr, "export %d started\n", exp.ID)
 	}
-	deadline := time.Now().Add(exportPollTimeout)
-	var pendingNoted bool
+	noted := false
+	noteWait := func() {
+		if opts.JSON || noted {
+			return
+		}
+		fmt.Fprintf(stderr, "waiting for export %d\n", exp.ID)
+		noted = true
+	}
 	for !exp.Finished() {
 		if msg := exp.Failed(); msg != "" {
 			return fmt.Errorf("export %d: %s", exp.ID, msg)
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("export %d still running after %s", exp.ID, exportPollTimeout)
+			return exportStillRunning(exp.ID, code)
 		}
-		if !opts.JSON && !pendingNoted {
-			fmt.Fprintf(stderr, "waiting for export %d\n", exp.ID)
-			pendingNoted = true
-		}
-		if err := sleep(ctx, exportPollInterval); err != nil {
+		noteWait()
+		if err := sleep(pollCtx, exportPollInterval); err != nil {
 			return err
 		}
-		exp, err = client.GetExport(ctx, base, token, exp.ID)
+		got, err := client.GetExport(pollCtx, base, token, exp.ID)
 		if err != nil {
 			return err
 		}
+		if got.ID == 0 {
+			got.ID = exp.ID
+		}
+		exp = got
 	}
 	if msg := exp.Failed(); msg != "" {
 		return fmt.Errorf("export %d: %s", exp.ID, msg)
 	}
+
 	var csv []byte
+	var n int64
 	for {
 		var pending bool
-		csv, pending, err = client.DownloadExport(ctx, base, token, exp.ID)
+		csv, n, pending, err = fetchExport(client, opts, base, token, exp.ID, stdout)
 		if err != nil {
 			return err
 		}
@@ -658,9 +713,10 @@ func cmdExport(client *api.Client, opts options, token string, stdout, stderr io
 			break
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("export %d still running after %s", exp.ID, exportPollTimeout)
+			return exportStillRunning(exp.ID, code)
 		}
-		if err := sleep(ctx, exportPollInterval); err != nil {
+		noteWait()
+		if err := sleep(pollCtx, exportPollInterval); err != nil {
 			return err
 		}
 	}
@@ -668,32 +724,103 @@ func cmdExport(client *api.Client, opts options, token string, stdout, stderr io
 		"id":     exp.ID,
 		"code":   code,
 		"format": "csv",
-		"bytes":  len(csv),
+		"bytes":  n,
 	}
 	if exp.NumRows != nil {
 		result["num_rows"] = *exp.NumRows
 	}
+	if exp.LastHitID != nil {
+		result["last_hit_id"] = *exp.LastHitID
+	}
 	if opts.Out != "" {
-		if err := os.WriteFile(opts.Out, csv, 0o600); err != nil {
-			return err
-		}
 		result["path"] = opts.Out
 		if opts.JSON {
 			return writeJSON(stdout, result)
 		}
 		fmt.Fprintf(stdout, "%s\n", opts.Out)
-		fmt.Fprintf(stderr, "wrote %d bytes to %s\n", len(csv), opts.Out)
+		fmt.Fprintf(stderr, "wrote %d bytes to %s\n", n, opts.Out)
 		return nil
 	}
 	if opts.JSON {
 		result["csv"] = string(csv)
 		return writeJSON(stdout, result)
 	}
-	if _, err := stdout.Write(csv); err != nil {
+	fmt.Fprintf(stderr, "wrote %d bytes\n", n)
+	return nil
+}
+
+func exportStillRunning(id int64, code string) error {
+	return fmt.Errorf("export %d still running after %s; resume with: gcli export %s --id %d", id, exportPollTimeout, code, id)
+}
+
+func fetchExport(client *api.Client, opts options, base, token string, id int64, stdout io.Writer) (csv []byte, n int64, pending bool, err error) {
+	dlCtx, cancel := context.WithTimeout(context.Background(), exportDownloadTimeout)
+	defer cancel()
+	if opts.JSON && opts.Out == "" {
+		csv, pending, err = client.DownloadExport(dlCtx, base, token, id)
+		if err != nil || pending {
+			return nil, 0, pending, err
+		}
+		return csv, int64(len(csv)), false, nil
+	}
+	rc, pending, err := client.OpenExport(dlCtx, base, token, id)
+	if err != nil || pending {
+		return nil, 0, pending, err
+	}
+	defer rc.Close()
+	if opts.Out != "" {
+		n, err = writeExportFile(opts.Out, rc)
+		return nil, n, false, err
+	}
+	n, err = io.Copy(stdout, rc)
+	return nil, n, false, err
+}
+
+// writeExportFile writes r to a temporary file next to path and renames it
+// into place only after the copy finishes. The temporary file is removed
+// when the copy or the rename fails.
+func writeExportFile(path string, r io.Reader) (int64, error) {
+	f, err := os.CreateTemp(filepath.Dir(path), ".gcli-export-*")
+	if err != nil {
+		return 0, err
+	}
+	tmp := f.Name()
+	keep := false
+	defer func() {
+		if !keep {
+			f.Close()
+			os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		return 0, err
+	}
+	n, err := io.Copy(f, r)
+	if err != nil {
+		return 0, err
+	}
+	if err := f.Close(); err != nil {
+		return 0, err
+	}
+	if err := replaceFile(tmp, path); err != nil {
+		return 0, err
+	}
+	keep = true
+	return n, nil
+}
+
+func replaceFile(tmp, path string) error {
+	err := os.Rename(tmp, path)
+	if err == nil {
+		return nil
+	}
+	if _, statErr := os.Stat(path); statErr != nil {
 		return err
 	}
-	fmt.Fprintf(stderr, "wrote %d bytes\n", len(csv))
-	return nil
+	if rmErr := os.Remove(path); rmErr != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func sleep(ctx context.Context, d time.Duration) error {
@@ -906,6 +1033,7 @@ func redact(msg, token string) string {
 // valueFlags are flags that consume the next argument.
 var valueFlags = map[string]bool{
 	"url": true, "link-domain": true, "from": true, "to": true, "top": true, "out": true, "path": true, "with": true,
+	"id": true, "start-from-hit-id": true,
 }
 
 // splitFlags pulls flags out from anywhere on the command line so
@@ -937,7 +1065,7 @@ func splitFlags(args []string) (flags, positionals []string, err error) {
 
 func defaultHTTP() *http.Client {
 	return &http.Client{
-		Timeout: 2 * time.Minute,
+		Timeout: requestTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("stopped after 5 redirects")
@@ -982,11 +1110,20 @@ Commands:
       languages, sizes, and campaigns. toprefs is already the referrers
       section. sizes is printed as the buckets the API returns.
 
-  export <code> [--out FILE]
+  export <code> [--out FILE] [--id N] [--start-from-hit-id N]
       Start a CSV export, wait until it is ready, and download it.
-      Without --out the CSV is written to stdout. With --out the file mode is 0600.
-      GoatCounter allows a new export about once an hour, and only stores
-      individual pageviews when that setting is enabled.
+      --id resumes export N and does not start another one.
+      --start-from-hit-id posts start_from_hit_id so the file continues
+      after that hit. It cannot be combined with --id.
+      Without --out the CSV is written to stdout. With --out the bytes are
+      written to a temporary file in the same directory and renamed into
+      place when the download finishes. The file mode is 0600.
+      If the export is still running after 5 minutes, the error includes
+      gcli export <code> --id N. A deleted file is not replaced with a new
+      export. JSON includes last_hit_id when the API sends it.
+      GoatCounter allows a new export about once an hour, keeps the file
+      for about 24 hours, and only stores individual pageviews when that
+      setting is enabled.
 
 Global flags:
   --json    Print one JSON document on stdout. Errors are JSON on stderr.
