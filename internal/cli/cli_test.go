@@ -11,7 +11,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/WillCraig/goatcounter-cli/internal/api"
 	"github.com/WillCraig/goatcounter-cli/internal/config"
 )
 
@@ -753,6 +755,9 @@ func TestExportRoundTrip(t *testing.T) {
 	if doc["path"] != outPath || doc["bytes"] != float64(len(csv)) || doc["num_rows"] != float64(1) {
 		t.Fatalf("doc %+v", doc)
 	}
+	if _, ok := doc["last_hit_id"]; ok {
+		t.Fatalf("omitted last_hit_id was included: %+v", doc)
+	}
 	got, err := os.ReadFile(outPath)
 	if err != nil {
 		t.Fatal(err)
@@ -798,6 +803,313 @@ func TestExportStdout(t *testing.T) {
 	}
 	if !strings.Contains(errOut, "export 1 started") {
 		t.Fatalf("stderr %s", errOut)
+	}
+}
+
+func TestExportResumeByID(t *testing.T) {
+	exportPollInterval = 0
+	t.Cleanup(func() { exportPollInterval = timeSecond })
+	var posts int
+	var polls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost:
+			posts++
+			http.Error(w, "posted", http.StatusInternalServerError)
+		case r.URL.Path == "/api/v0/export/9":
+			polls++
+			if polls < 2 {
+				ioWrite(w, `{"id":9,"finished_at":null}`)
+				return
+			}
+			ioWrite(w, `{"id":9,"finished_at":"2026-11-13T00:00:00Z","num_rows":2,"last_hit_id":42}`)
+		case r.URL.Path == "/api/v0/export/9/download":
+			ioWrite(w, "hit\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--json", "--url", srv.URL, "export", "blog", "--id", "9")
+	if code != 0 {
+		t.Fatalf("json code=%d err=%s", code, errOut)
+	}
+	if posts != 0 {
+		t.Fatalf("posts %d", posts)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(out)
+	}
+	if doc["id"] != float64(9) || doc["last_hit_id"] != float64(42) || doc["csv"] != "hit\n" || doc["bytes"] != float64(4) || doc["num_rows"] != float64(2) {
+		t.Fatalf("doc %+v", doc)
+	}
+	if strings.Contains(errOut, "started") || strings.Contains(errOut, "waiting") || strings.Contains(errOut, "hit") {
+		t.Fatalf("stderr %q", errOut)
+	}
+
+	polls = 0
+	code, out, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "export", "blog", "--id", "9")
+	if code != 0 {
+		t.Fatalf("text code=%d err=%s", code, errOut)
+	}
+	if out != "hit\n" {
+		t.Fatalf("stdout %q", out)
+	}
+	if strings.Contains(errOut, "started") || !strings.Contains(errOut, "waiting for export 9") {
+		t.Fatalf("stderr %q", errOut)
+	}
+	if strings.Contains(errOut, "hit") {
+		t.Fatalf("csv on stderr %q", errOut)
+	}
+}
+
+func TestExportStartFromHitID(t *testing.T) {
+	exportPollInterval = 0
+	t.Cleanup(func() { exportPollInterval = timeSecond })
+	var posts int
+	var hit *int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v0/export":
+			posts++
+			var body struct {
+				Format string `json:"format"`
+				Start  *int64 `json:"start_from_hit_id"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("body %v", err)
+			}
+			if body.Format != "csv" {
+				t.Errorf("format %q", body.Format)
+			}
+			hit = body.Start
+			w.WriteHeader(http.StatusAccepted)
+			ioWrite(w, `{"id":3,"finished_at":"2026-11-13T00:00:00Z","last_hit_id":50}`)
+		case strings.HasSuffix(r.URL.Path, "/download"):
+			ioWrite(w, "z\n")
+		default:
+			ioWrite(w, `{"id":3,"finished_at":"2026-11-13T00:00:00Z","last_hit_id":50}`)
+		}
+	}))
+	defer srv.Close()
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--json", "--url", srv.URL, "export", "blog", "--start-from-hit-id", "42")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if posts != 1 || hit == nil || *hit != 42 {
+		t.Fatalf("posts=%d hit=%v", posts, hit)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(out)
+	}
+	if doc["last_hit_id"] != float64(50) || doc["csv"] != "z\n" {
+		t.Fatalf("doc %+v", doc)
+	}
+}
+
+func TestExportIDFlagsUsage(t *testing.T) {
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"export", "blog", "--id", "1", "--start-from-hit-id", "2"}, "cannot be used together"},
+		{[]string{"export", "blog", "--id", "0"}, "--id must be a positive integer"},
+		{[]string{"export", "blog", "--id", "-3"}, "--id must be a positive integer"},
+		{[]string{"export", "blog", "--start-from-hit-id", "no"}, "--start-from-hit-id must be a positive integer"},
+		{[]string{"sites", "--id", "1", "--url", "http://127.0.0.1:1"}, "sites accepts only"},
+	}
+	for _, tc := range cases {
+		code, _, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, tc.args...)
+		if code != exitUsage || !strings.Contains(errOut, tc.want) {
+			t.Fatalf("args %v code=%d err=%s", tc.args, code, errOut)
+		}
+	}
+	code, out, errOut := run(t, nil, "--help")
+	if code != 0 || !strings.Contains(out, "--id") || !strings.Contains(out, "--start-from-hit-id") {
+		t.Fatalf("help code=%d out=%s err=%s", code, out, errOut)
+	}
+}
+
+func TestExportTimeoutNamesResumeCommand(t *testing.T) {
+	exportPollInterval = 0
+	exportPollTimeout = 200 * time.Millisecond
+	prevReq := requestTimeout
+	requestTimeout = time.Second
+	t.Cleanup(func() {
+		exportPollInterval = timeSecond
+		exportPollTimeout = 5 * 60 * timeSecond
+		requestTimeout = prevReq
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusAccepted)
+		}
+		ioWrite(w, `{"id":4,"finished_at":null}`)
+	}))
+	defer srv.Close()
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "export", "blog")
+	if code != exitAPI || out != "" {
+		t.Fatalf("code=%d out=%q err=%s", code, out, errOut)
+	}
+	if !strings.Contains(errOut, "export 4") || !strings.Contains(errOut, "gcli export blog --id 4") {
+		t.Fatalf("err %s", errOut)
+	}
+}
+
+func TestExportFileGoneDoesNotPostReplacement(t *testing.T) {
+	exportPollInterval = 0
+	t.Cleanup(func() { exportPollInterval = timeSecond })
+	var posts int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost:
+			posts++
+			http.Error(w, "posted", http.StatusInternalServerError)
+		case r.URL.Path == "/api/v0/export/8":
+			ioWrite(w, `{"id":8,"finished_at":"2026-11-13T00:00:00Z"}`)
+		case r.URL.Path == "/api/v0/export/8/download":
+			w.WriteHeader(http.StatusBadRequest)
+			ioWrite(w, `{"error":"exports are kept for 24 hours; this export file has been deleted"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "hits.csv")
+	if err := os.WriteFile(outPath, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "export", "blog", "--id", "8", "--out", outPath)
+	if code != exitAPI || out != "" {
+		t.Fatalf("code=%d out=%q err=%s", code, out, errOut)
+	}
+	if posts != 0 {
+		t.Fatalf("posts %d", posts)
+	}
+	if !strings.Contains(errOut, "export 8") || !strings.Contains(errOut, "gone") {
+		t.Fatalf("err %s", errOut)
+	}
+	got, err := os.ReadFile(outPath)
+	if err != nil || string(got) != "keep" {
+		t.Fatalf("file %q err %v", got, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("dir %+v", entries)
+	}
+}
+
+func TestExportStreamIgnoresJSONByteCap(t *testing.T) {
+	old := api.MaxBodyBytes
+	api.MaxBodyBytes = 60
+	exportPollInterval = 0
+	t.Cleanup(func() {
+		api.MaxBodyBytes = old
+		exportPollInterval = timeSecond
+	})
+	csv := strings.Repeat("a", 200)
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	if _, err := zw.Write([]byte(csv)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	payload := append([]byte(nil), gz.Bytes()...)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost:
+			w.WriteHeader(http.StatusAccepted)
+			ioWrite(w, `{"id":5,"finished_at":"2026-11-13T00:00:00Z"}`)
+		case strings.HasSuffix(r.URL.Path, "/download"):
+			w.Header().Set("Content-Type", "application/gzip")
+			w.Write(payload)
+		default:
+			ioWrite(w, `{"id":5,"finished_at":"2026-11-13T00:00:00Z"}`)
+		}
+	}))
+	defer srv.Close()
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--json", "--url", srv.URL, "export", "blog")
+	if code != exitAPI || out != "" || !strings.Contains(errOut, "larger than") {
+		t.Fatalf("json code=%d out=%q err=%s", code, out, errOut)
+	}
+
+	code, out, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "export", "blog")
+	if code != 0 || out != csv {
+		t.Fatalf("stdout code=%d out=%q err=%s", code, out, errOut)
+	}
+
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "hits.csv")
+	if err := os.WriteFile(outPath, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--json", "--url", srv.URL, "export", "blog", "--out", outPath)
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(out)
+	}
+	if doc["bytes"] != float64(len(csv)) || doc["path"] != outPath {
+		t.Fatalf("doc %+v", doc)
+	}
+	if _, ok := doc["csv"]; ok {
+		t.Fatal("csv embedded next to a file")
+	}
+	got, err := os.ReadFile(outPath)
+	if err != nil || string(got) != csv {
+		t.Fatalf("file %q err %v", got, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("dir %+v err %v", entries, err)
+	}
+}
+
+func TestExportDownloadHasItsOwnTimeout(t *testing.T) {
+	prevPoll := exportPollTimeout
+	prevReq := requestTimeout
+	prevDL := exportDownloadTimeout
+	exportPollInterval = 0
+	exportPollTimeout = 100 * time.Millisecond
+	requestTimeout = time.Second
+	exportDownloadTimeout = 5 * time.Second
+	t.Cleanup(func() {
+		exportPollInterval = timeSecond
+		exportPollTimeout = prevPoll
+		requestTimeout = prevReq
+		exportDownloadTimeout = prevDL
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/download") {
+			time.Sleep(1500 * time.Millisecond)
+			ioWrite(w, "slow\n")
+			return
+		}
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusAccepted)
+		}
+		ioWrite(w, `{"id":6,"finished_at":"2026-11-13T00:00:00Z"}`)
+	}))
+	defer srv.Close()
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "export", "blog")
+	if code != 0 || out != "slow\n" {
+		t.Fatalf("code=%d out=%q err=%s", code, out, errOut)
 	}
 }
 

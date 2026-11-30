@@ -394,7 +394,7 @@ func TestExportGzip(t *testing.T) {
 	defer srv.Close()
 
 	c := &Client{HTTP: srv.Client()}
-	exp, err := c.StartExport(context.Background(), srv.URL, "tok")
+	exp, err := c.StartExport(context.Background(), srv.URL, "tok", 0)
 	if err != nil || exp.ID != 7 || exp.Finished() {
 		t.Fatalf("start %+v %v", exp, err)
 	}
