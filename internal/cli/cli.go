@@ -111,6 +111,7 @@ type options struct {
 	Top        int
 	TopSet     bool
 	Out        string
+	Path       string
 	With       string
 	WithPages  []string
 	Command    string
@@ -166,6 +167,11 @@ func parseArgs(args []string) (options, error) {
 			opts.TopSet = true
 		case "out":
 			opts.Out, err = take()
+		case "path":
+			opts.Path, err = take()
+			if err == nil && opts.Path == "" {
+				err = usageErrf("--path needs a value")
+			}
 		case "with":
 			if opts.With != "" {
 				err = usageErrf("--with was set more than once")
@@ -224,7 +230,7 @@ func validateCommand(opts options) error {
 		if len(opts.Args) != 0 {
 			return usageErrf("sites takes no arguments")
 		}
-		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.With != "" {
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.Path != "" || opts.With != "" {
 			return usageErrf("sites accepts only --json and --url")
 		}
 	case "site":
@@ -242,7 +248,7 @@ func validateCommand(opts options) error {
 				return err
 			}
 		}
-		if opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.With != "" {
+		if opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.Path != "" || opts.With != "" {
 			return usageErrf("site create accepts --json, --url, and --link-domain")
 		}
 	case "snippet":
@@ -252,12 +258,12 @@ func validateCommand(opts options) error {
 		if err := checkCode(opts.Args[0]); err != nil {
 			return err
 		}
-		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.With != "" {
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.Path != "" || opts.With != "" {
 			return usageErrf("snippet accepts only --json and --url")
 		}
 	case "stats":
 		if len(opts.Args) != 1 {
-			return usageErrf("usage: gcli stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N] [--with LIST]")
+			return usageErrf("usage: gcli stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N] [--path PATH] [--with LIST]")
 		}
 		if err := checkCode(opts.Args[0]); err != nil {
 			return err
@@ -272,7 +278,7 @@ func validateCommand(opts options) error {
 			return err
 		}
 		if opts.LinkDomain != "" || opts.Out != "" {
-			return usageErrf("stats accepts --json, --url, --from, --to, --top, and --with")
+			return usageErrf("stats accepts --json, --url, --from, --to, --top, --path, and --with")
 		}
 	case "export":
 		if len(opts.Args) != 1 {
@@ -281,7 +287,7 @@ func validateCommand(opts options) error {
 		if err := checkCode(opts.Args[0]); err != nil {
 			return err
 		}
-		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.With != "" {
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.Path != "" || opts.With != "" {
 			return usageErrf("export accepts --json, --url, and --out")
 		}
 	default:
@@ -441,15 +447,23 @@ func cmdStats(client *api.Client, opts options, token string, stdout io.Writer) 
 		return err
 	}
 	ctx := context.Background()
-	total, err := client.Total(ctx, base, token, start, end)
+	total, err := client.Total(ctx, base, token, start, end, opts.Path)
 	if err != nil {
 		return err
 	}
-	hits, err := client.Hits(ctx, base, token, start, end, opts.Top)
+	hits, err := client.Hits(ctx, base, token, start, end, opts.Top, opts.Path)
 	if err != nil {
 		return err
 	}
-	refs, err := client.TopRefs(ctx, base, token, start, end, opts.Top)
+	var refs api.RefsPage
+	switch {
+	case opts.Path == "":
+		refs, err = client.TopRefs(ctx, base, token, start, end, opts.Top)
+	case len(hits.Hits) > 0 && hits.Hits[0].PathID != 0:
+		refs, err = client.PathRefs(ctx, base, token, hits.Hits[0].PathID, start, end, opts.Top)
+	default:
+		refs.Stats = []api.Ref{}
+	}
 	if err != nil {
 		return err
 	}
@@ -457,7 +471,7 @@ func cmdStats(client *api.Client, opts options, token string, stdout io.Writer) 
 	if len(opts.WithPages) > 0 {
 		breakdowns = make(map[string]breakdown, len(opts.WithPages))
 		for _, page := range opts.WithPages {
-			got, err := client.StatPage(ctx, base, token, page, start, end, opts.Top)
+			got, err := client.StatPage(ctx, base, token, page, start, end, opts.Top, opts.Path)
 			if err != nil {
 				return err
 			}
@@ -891,7 +905,7 @@ func redact(msg, token string) string {
 
 // valueFlags are flags that consume the next argument.
 var valueFlags = map[string]bool{
-	"url": true, "link-domain": true, "from": true, "to": true, "top": true, "out": true, "with": true,
+	"url": true, "link-domain": true, "from": true, "to": true, "top": true, "out": true, "path": true, "with": true,
 }
 
 // splitFlags pulls flags out from anywhere on the command line so
@@ -955,12 +969,15 @@ Commands:
       On goatcounter.com the script is loaded from gc.zgo.at.
       With a self-hosted --url, the script is loaded from that origin.
 
-  stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N] [--with LIST]
+  stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N] [--path PATH] [--with LIST]
       Total visitors, the daily series, top pages, and top referrers.
       Dates are inclusive UTC days. Omitted dates use the API default
       (about the last 7 days). --top is 1 to 100 and defaults to 10.
       Text prints visitors, events, utc visitors, and one day and daily
       count per line. Hourly counts are included in JSON only.
+      --path limits the totals, pages, breakdowns, and referrers to one
+      path. The value has to match the path field this command prints.
+      Referrers are then that path's referrers, not the site-wide list.
       --with is a comma-separated list of browsers, systems, locations,
       languages, sizes, and campaigns. toprefs is already the referrers
       section. sizes is printed as the buckets the API returns.

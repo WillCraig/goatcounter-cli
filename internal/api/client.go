@@ -168,9 +168,11 @@ func (c *Client) CreateSite(ctx context.Context, base, token, code, linkDomain s
 }
 
 // Total calls GET /api/v0/stats/total.
-func (c *Client) Total(ctx context.Context, base, token, start, end string) (Total, error) {
+// path, when set, is sent unchanged as include_paths with path_by_name.
+func (c *Client) Total(ctx context.Context, base, token, start, end, path string) (Total, error) {
 	q := url.Values{}
 	setRange(q, start, end)
+	setPath(q, path)
 	var out Total
 	if err := c.getJSON(ctx, base, token, "/api/v0/stats/total", q, &out); err != nil {
 		return Total{}, err
@@ -179,9 +181,10 @@ func (c *Client) Total(ctx context.Context, base, token, start, end string) (Tot
 }
 
 // Hits calls GET /api/v0/stats/hits.
-func (c *Client) Hits(ctx context.Context, base, token, start, end string, limit int) (HitsPage, error) {
+func (c *Client) Hits(ctx context.Context, base, token, start, end string, limit int, path string) (HitsPage, error) {
 	q := url.Values{}
 	setRange(q, start, end)
+	setPath(q, path)
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))
 	}
@@ -193,6 +196,45 @@ func (c *Client) Hits(ctx context.Context, base, token, start, end string, limit
 		out.Hits = []Hit{}
 	}
 	return out, nil
+}
+
+// StatPage calls GET /api/v0/stats/{page}.
+func (c *Client) StatPage(ctx context.Context, base, token, page, start, end string, limit int, path string) (StatPage, error) {
+	q := url.Values{}
+	setRange(q, start, end)
+	setPath(q, path)
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	var out StatPage
+	if err := c.getJSON(ctx, base, token, "/api/v0/stats/"+page, q, &out); err != nil {
+		return StatPage{}, err
+	}
+	if out.Stats == nil {
+		out.Stats = []HitStat{}
+	}
+	return out, nil
+}
+
+// PathRefs calls GET /api/v0/stats/hits/{pathID}.
+func (c *Client) PathRefs(ctx context.Context, base, token string, pathID int64, start, end string, limit int) (RefsPage, error) {
+	q := url.Values{}
+	setRange(q, start, end)
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	var raw struct {
+		Refs []Ref `json:"refs"`
+		More bool  `json:"more"`
+	}
+	path := "/api/v0/stats/hits/" + strconv.FormatInt(pathID, 10)
+	if err := c.getJSON(ctx, base, token, path, q, &raw); err != nil {
+		return RefsPage{}, err
+	}
+	if raw.Refs == nil {
+		raw.Refs = []Ref{}
+	}
+	return RefsPage{Stats: raw.Refs, More: raw.More}, nil
 }
 
 // TopRefs calls GET /api/v0/stats/toprefs.
@@ -208,24 +250,6 @@ func (c *Client) TopRefs(ctx context.Context, base, token, start, end string, li
 	}
 	if out.Stats == nil {
 		out.Stats = []Ref{}
-	}
-	return out, nil
-}
-
-// StatPage calls GET /api/v0/stats/{page}.
-func (c *Client) StatPage(ctx context.Context, base, token, page, start, end string, limit int) (StatPage, error) {
-	q := url.Values{}
-	setRange(q, start, end)
-	if limit > 0 {
-		q.Set("limit", strconv.Itoa(limit))
-	}
-	var out StatPage
-	path := "/api/v0/stats/" + page
-	if err := c.getJSON(ctx, base, token, path, q, &out); err != nil {
-		return StatPage{}, err
-	}
-	if out.Stats == nil {
-		out.Stats = []HitStat{}
 	}
 	return out, nil
 }
@@ -279,6 +303,14 @@ func setRange(q url.Values, start, end string) {
 	if end != "" {
 		q.Set("end", end)
 	}
+}
+
+func setPath(q url.Values, path string) {
+	if path == "" {
+		return
+	}
+	q.Set("path_by_name", "true")
+	q.Set("include_paths", path)
 }
 
 func (c *Client) getJSON(ctx context.Context, base, token, path string, q url.Values, dest any) error {
