@@ -116,6 +116,44 @@ func TestStatsQuery(t *testing.T) {
 	}
 }
 
+func TestDailySeriesKeptAsReturned(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v0/stats/total":
+			io.WriteString(w, `{"total":5,"total_events":1,"total_utc":4,"stats":[{"day":"2019-08-10","hourly":[0,9,0],"daily":3,"weekly":8},{"day":"not-a-utc-bucket","daily":1}]}`)
+		case "/api/v0/stats/hits":
+			io.WriteString(w, `{"hits":[{"count":3,"path_id":9,"path":"/","title":"Home","max":3,"stats":[{"day":"2019-08-10","hourly":[0,9,0],"daily":3}]}],"total":3,"more":false}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := &Client{HTTP: srv.Client()}
+	ctx := context.Background()
+	total, err := c.Total(ctx, srv.URL, "tok", "2019-08-10T00:00:00Z", "2019-08-11T23:59:59Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total.TotalUTC != 4 || len(total.Stats) != 2 {
+		t.Fatalf("total %+v", total)
+	}
+	if total.Stats[0].Day != "2019-08-10" || total.Stats[0].Daily != 3 || total.Stats[0].Weekly != 8 || len(total.Stats[0].Hourly) != 3 || total.Stats[0].Hourly[1] != 9 {
+		t.Fatalf("day0 %+v", total.Stats[0])
+	}
+	if total.Stats[1].Day != "not-a-utc-bucket" || total.Stats[1].Daily != 1 || total.Stats[1].Hourly != nil {
+		t.Fatalf("day1 %+v", total.Stats[1])
+	}
+	hits, err := c.Hits(ctx, srv.URL, "tok", "", "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits.Hits) != 1 || hits.Hits[0].Max != 3 || len(hits.Hits[0].Stats) != 1 || hits.Hits[0].Stats[0].Day != "2019-08-10" {
+		t.Fatalf("hits %+v", hits)
+	}
+}
+
 func TestAPIError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
