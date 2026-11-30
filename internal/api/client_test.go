@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestListSitesAuthAndURL(t *testing.T) {
@@ -97,15 +98,15 @@ func TestStatsQuery(t *testing.T) {
 
 	c := &Client{HTTP: srv.Client()}
 	ctx := context.Background()
-	total, err := c.Total(ctx, srv.URL, token, "2026-11-01T00:00:00Z", "2026-11-07T23:59:59Z")
+	total, err := c.Total(ctx, srv.URL, token, "2026-11-01T00:00:00Z", "2026-11-07T23:59:59Z", "")
 	if err != nil || total.Total != 12 || total.TotalEvents != 2 {
 		t.Fatalf("total %+v err %v", total, err)
 	}
-	hits, err := c.Hits(ctx, srv.URL, token, "2026-11-01T00:00:00Z", "2026-11-07T23:59:59Z", 3)
+	hits, err := c.Hits(ctx, srv.URL, token, "2026-11-01T00:00:00Z", "2026-11-07T23:59:59Z", 3, "", nil)
 	if err != nil || len(hits.Hits) != 1 || !hits.More || hits.Hits[0].Path != "/" {
 		t.Fatalf("hits %+v err %v", hits, err)
 	}
-	refs, err := c.TopRefs(ctx, srv.URL, token, "2026-11-01T00:00:00Z", "2026-11-07T23:59:59Z", 3)
+	refs, err := c.TopRefs(ctx, srv.URL, token, "2026-11-01T00:00:00Z", "2026-11-07T23:59:59Z", 3, 0)
 	if err != nil || len(refs.Stats) != 1 || refs.Stats[0].Name != "Google" {
 		t.Fatalf("refs %+v err %v", refs, err)
 	}
@@ -256,4 +257,127 @@ func asStatus(err error, dest **StatusError) bool {
 		*dest = se
 	}
 	return ok
+}
+
+func TestHitsExcludeAndOffsets(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v0/stats/hits":
+			if q.Get("exclude_paths") != "1,2" || q.Get("limit") != "100" || q.Get("path_by_name") != "" {
+				t.Errorf("hits query %s", r.URL.RawQuery)
+			}
+			io.WriteString(w, `{"hits":[{"count":1,"path_id":3,"path":"/c"}],"total":1,"more":false}`)
+		case "/api/v0/stats/toprefs":
+			if q.Get("offset") != "4" {
+				t.Errorf("toprefs query %s", r.URL.RawQuery)
+			}
+			io.WriteString(w, `{"stats":[{"name":"News","count":1}],"more":false}`)
+		case "/api/v0/stats/browsers":
+			if q.Get("offset") != "2" || q.Get("include_paths") != "/posts/hello world" || q.Get("path_by_name") != "true" {
+				t.Errorf("browsers query %s", r.URL.RawQuery)
+			}
+			io.WriteString(w, `{"stats":[{"name":"Firefox","count":2}],"more":false}`)
+		case "/api/v0/stats/hits/42":
+			if q.Get("offset") != "2" {
+				t.Errorf("path refs query %s", r.URL.RawQuery)
+			}
+			io.WriteString(w, `{"refs":[{"name":"News","count":2,"ref_scheme":"o"}],"more":false}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := &Client{HTTP: srv.Client()}
+	ctx := context.Background()
+	hits, err := c.Hits(ctx, srv.URL, "tok", "", "", 100, "", []int64{1, 2})
+	if err != nil || len(hits.Hits) != 1 || hits.Total != 1 {
+		t.Fatalf("hits %+v err %v", hits, err)
+	}
+	refs, err := c.TopRefs(ctx, srv.URL, "tok", "", "", 100, 4)
+	if err != nil || refs.Stats[0].Name != "News" {
+		t.Fatalf("refs %+v err %v", refs, err)
+	}
+	page, err := c.StatPage(ctx, srv.URL, "tok", "browsers", "", "", 100, 2, "/posts/hello world")
+	if err != nil || page.Stats[0].Name != "Firefox" {
+		t.Fatalf("page %+v err %v", page, err)
+	}
+	pathRefs, err := c.PathRefs(ctx, srv.URL, "tok", 42, "", "", 100, 2)
+	if err != nil || pathRefs.Stats[0].RefScheme != "o" || pathRefs.Stats[0].Name != "News" {
+		t.Fatalf("path refs %+v err %v", pathRefs, err)
+	}
+}
+
+func TestRateLimitRetries(t *testing.T) {
+	var calls, inflight, maxInflight int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inflight++
+		if inflight > maxInflight {
+			maxInflight = inflight
+		}
+		defer func() { inflight-- }()
+		calls++
+		if calls < 3 {
+			w.Header().Set("X-Rate-Limit-Reset", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			io.WriteString(w, `{"error":"rate"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"total":1,"total_events":0,"total_utc":1}`)
+	}))
+	defer srv.Close()
+
+	total, err := (&Client{HTTP: srv.Client()}).Total(context.Background(), srv.URL, "tok", "", "", "")
+	if err != nil || total.Total != 1 {
+		t.Fatalf("total %+v err %v", total, err)
+	}
+	if calls != 3 || maxInflight != 1 {
+		t.Fatalf("calls=%d inflight=%d", calls, maxInflight)
+	}
+}
+
+func TestRateLimitResetTooLong(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("X-Rate-Limit-Reset", "45")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	_, err := (&Client{HTTP: srv.Client()}).GetExport(context.Background(), srv.URL, "tok", 9)
+	if err == nil || !strings.Contains(err.Error(), "45") {
+		t.Fatalf("err %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls %d", calls)
+	}
+}
+
+func TestRateLimitMissingResetWaits(t *testing.T) {
+	rateLimitMissingWait = 20 * time.Millisecond
+	t.Cleanup(func() { rateLimitMissingWait = time.Second })
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"sites":[]}`)
+	}))
+	defer srv.Close()
+
+	start := time.Now()
+	sites, err := (&Client{HTTP: srv.Client()}).ListSites(context.Background(), srv.URL, "tok")
+	if err != nil || len(sites) != 0 {
+		t.Fatalf("sites %+v err %v", sites, err)
+	}
+	if calls != 2 || time.Since(start) < 20*time.Millisecond {
+		t.Fatalf("calls=%d waited %s", calls, time.Since(start))
+	}
 }
