@@ -100,7 +100,7 @@ gcli export myblog --out hits.csv
 
 `snippet` does not call the network and does not need a token. On goatcounter.com the script loads `count.js` from `gc.zgo.at`. With a self-hosted `--url`, it loads `count.js` from that origin.
 
-`stats` prints GoatCounter's visitor total (GoatCounter counts visitors, not every raw page load), the top pages from `/api/v0/stats/hits`, and the top referrers from `/api/v0/stats/toprefs`. Dates are inclusive UTC days (`YYYY-MM-DD`). Omitted dates use the API default of about the last 7 days. `--top` is 1 to 100 and defaults to 10.
+`stats` prints GoatCounter's visitor total (GoatCounter counts visitors, not every raw page load), `utc visitors` (`total_utc`), one line per day from the API series (`day`, then that day's `daily` count, unchanged), the top pages from `/api/v0/stats/hits`, and the top referrers from `/api/v0/stats/toprefs`. JSON adds `by_day` on the document and `by_day` plus `max` on each page, using the API's day field names. Hourly counts stay in JSON. Dates are inclusive UTC days (`YYYY-MM-DD`). Omitted dates use the API default of about the last 7 days. `--top` is 1 to 100 and defaults to 10. The three stats calls still run first, and nothing is written until all of them succeed.
 
 `export` starts a CSV export, waits until `finished_at` is set, and downloads it. GoatCounter gzips the file; `gcli` decompresses it. Without `--out` the CSV is written to stdout and status lines go to stderr. With `--out` the file is mode `0600`. A new export can be started about once an hour. Individual pageviews are included only when that site setting is enabled.
 

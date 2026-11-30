@@ -42,13 +42,25 @@ type Site struct {
 	LinkDomain string  `json:"link_domain"`
 }
 
+// DayStat is one element of the stats array on totals and hits.
+// Day is kept exactly as the API sent it.
+type DayStat struct {
+	Day     string `json:"day"`
+	Hourly  []int  `json:"hourly,omitempty"`
+	Daily   int    `json:"daily"`
+	Weekly  int    `json:"weekly,omitempty"`
+	Monthly int    `json:"monthly,omitempty"`
+}
+
 // Hit is one row from /api/v0/stats/hits.
 type Hit struct {
-	Count  int    `json:"count"`
-	PathID int64  `json:"path_id"`
-	Path   string `json:"path"`
-	Event  bool   `json:"event"`
-	Title  string `json:"title"`
+	Count  int       `json:"count"`
+	PathID int64     `json:"path_id"`
+	Path   string    `json:"path"`
+	Event  bool      `json:"event"`
+	Title  string    `json:"title"`
+	Max    int       `json:"max"`
+	Stats  []DayStat `json:"stats"`
 }
 
 // Ref is one row from /api/v0/stats/toprefs.
@@ -60,9 +72,10 @@ type Ref struct {
 
 // Total is the /api/v0/stats/total payload the CLI keeps.
 type Total struct {
-	Total       int `json:"total"`
-	TotalEvents int `json:"total_events"`
-	TotalUTC    int `json:"total_utc"`
+	Total       int       `json:"total"`
+	TotalEvents int       `json:"total_events"`
+	TotalUTC    int       `json:"total_utc"`
+	Stats       []DayStat `json:"stats"`
 }
 
 // HitsPage is the /api/v0/stats/hits payload the CLI keeps.

@@ -235,6 +235,149 @@ func TestStatsFlagsAfterCode(t *testing.T) {
 	if doc["total"] != float64(5) || doc["code"] != "blog" {
 		t.Fatalf("doc %+v", doc)
 	}
+	if days, ok := doc["by_day"].([]any); !ok || len(days) != 0 {
+		t.Fatalf("by_day %#v", doc["by_day"])
+	}
+	pages, _ := doc["pages"].([]any)
+	if len(pages) != 2 {
+		t.Fatalf("pages %#v", doc["pages"])
+	}
+	page, _ := pages[0].(map[string]any)
+	if page["max"] != float64(0) {
+		t.Fatalf("max %#v", page["max"])
+	}
+	if days, ok := page["by_day"].([]any); !ok || len(days) != 0 {
+		t.Fatalf("page by_day %#v", page["by_day"])
+	}
+}
+
+func TestStatsDailySeries(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		switch r.URL.Path {
+		case "/api/v0/stats/total":
+			if r.URL.Query().Get("start") != "2019-08-10T00:00:00Z" || r.URL.Query().Get("end") != "2019-08-11T23:59:59Z" {
+				t.Errorf("range %s", r.URL.RawQuery)
+			}
+			ioWrite(w, `{"total":5,"total_events":1,"total_utc":4,"stats":[{"day":"2019-08-10","hourly":[0,9,0],"daily":3,"weekly":8},{"day":"not-a-utc-bucket","daily":1}]}`)
+		case "/api/v0/stats/hits":
+			ioWrite(w, `{"hits":[{"count":3,"path_id":9,"path":"/","title":"Home","max":3,"stats":[{"day":"2019-08-10","hourly":[0,9,0],"daily":3,"monthly":2}]}],"total":3,"more":false}`)
+		case "/api/v0/stats/toprefs":
+			ioWrite(w, `{"stats":[{"name":"Google","count":6,"ref_scheme":"g"}],"more":false}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "stats", "blog", "--from", "2019-08-10", "--to", "2019-08-11")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if !strings.Contains(out, "visitors: 5") || !strings.Contains(out, "events: 1") || !strings.Contains(out, "utc visitors: 4") {
+		t.Fatalf("totals:\n%s", out)
+	}
+	if !strings.Contains(out, "2019-08-10  3\n") || !strings.Contains(out, "not-a-utc-bucket  1\n") {
+		t.Fatalf("days:\n%s", out)
+	}
+	body := out
+	if i := strings.Index(out, "\n"); i >= 0 {
+		body = out[i+1:]
+	}
+	for _, leak := range []string{"hourly", "weekly", "monthly", "\t9", " 9", " 8\n", " 2\n"} {
+		if strings.Contains(body, leak) {
+			t.Fatalf("text leaked %q:\n%s", leak, out)
+		}
+	}
+	wantPaths := []string{"/api/v0/stats/total", "/api/v0/stats/hits", "/api/v0/stats/toprefs"}
+	if !samePaths(paths, wantPaths) {
+		t.Fatalf("paths %v", paths)
+	}
+
+	code, out, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--json", "--url", srv.URL, "stats", "blog", "--from", "2019-08-10", "--to", "2019-08-11")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(err)
+	}
+	days, _ := doc["by_day"].([]any)
+	if len(days) != 2 {
+		t.Fatalf("by_day %#v", doc["by_day"])
+	}
+	day0, _ := days[0].(map[string]any)
+	if day0["day"] != "2019-08-10" || day0["daily"] != float64(3) || day0["weekly"] != float64(8) {
+		t.Fatalf("day0 %#v", day0)
+	}
+	hourly, _ := day0["hourly"].([]any)
+	if len(hourly) != 3 || hourly[1] != float64(9) {
+		t.Fatalf("hourly %#v", day0["hourly"])
+	}
+	if _, ok := doc["stats"]; ok {
+		t.Fatal("document used stats instead of by_day")
+	}
+	pages, _ := doc["pages"].([]any)
+	if len(pages) != 1 {
+		t.Fatalf("pages %#v", doc["pages"])
+	}
+	page, _ := pages[0].(map[string]any)
+	if page["max"] != float64(3) || page["path"] != "/" || page["path_id"] != float64(9) {
+		t.Fatalf("page %#v", page)
+	}
+	if _, ok := page["stats"]; ok {
+		t.Fatal("page used stats instead of by_day")
+	}
+	pageDays, _ := page["by_day"].([]any)
+	if len(pageDays) != 1 {
+		t.Fatalf("page by_day %#v", page["by_day"])
+	}
+	pageDay, _ := pageDays[0].(map[string]any)
+	if pageDay["day"] != "2019-08-10" || pageDay["monthly"] != float64(2) {
+		t.Fatalf("page day %#v", pageDay)
+	}
+}
+
+func TestStatsWritesNothingUntilAllCallsSucceed(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		switch r.URL.Path {
+		case "/api/v0/stats/total":
+			ioWrite(w, `{"total":5,"total_events":1,"total_utc":4,"stats":[{"day":"2019-08-10","daily":3}]}`)
+		case "/api/v0/stats/hits":
+			ioWrite(w, `{"hits":[{"count":3,"path":"/","max":1,"stats":[{"day":"2019-08-10","daily":3}]}],"more":false}`)
+		case "/api/v0/stats/toprefs":
+			http.Error(w, `{"error":"unavailable"}`, http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "stats", "blog")
+	if code != exitAPI {
+		t.Fatalf("code=%d err=%s", code, errOut)
+	}
+	if out != "" {
+		t.Fatalf("stdout %q", out)
+	}
+	if calls != 3 {
+		t.Fatalf("calls %d", calls)
+	}
+}
+
+func samePaths(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func TestExportRoundTrip(t *testing.T) {

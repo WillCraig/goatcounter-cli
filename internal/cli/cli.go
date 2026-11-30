@@ -413,10 +413,7 @@ func cmdStats(client *api.Client, opts options, token string, stdout io.Writer) 
 	if err != nil {
 		return err
 	}
-	pages := hits.Hits
-	if pages == nil {
-		pages = []api.Hit{}
-	}
+	pages := pagesFrom(hits.Hits)
 	referrers := refs.Stats
 	if referrers == nil {
 		referrers = []api.Ref{}
@@ -429,6 +426,7 @@ func cmdStats(client *api.Client, opts options, token string, stdout io.Writer) 
 		Total:         total.Total,
 		TotalEvents:   total.TotalEvents,
 		TotalUTC:      total.TotalUTC,
+		ByDay:         daysOrEmpty(total.Stats),
 		Pages:         pages,
 		MorePages:     hits.More,
 		Referrers:     referrers,
@@ -437,15 +435,50 @@ func cmdStats(client *api.Client, opts options, token string, stdout io.Writer) 
 	if opts.JSON {
 		return writeJSON(stdout, out)
 	}
-	fmt.Fprintf(stdout, "%s  %s\n", code, base)
-	if opts.From != "" || opts.To != "" {
-		fmt.Fprintf(stdout, "%s .. %s\n", blank(opts.From), blank(opts.To))
+	writeStatsText(stdout, out)
+	return nil
+}
+
+func daysOrEmpty(days []api.DayStat) []api.DayStat {
+	if days == nil {
+		return []api.DayStat{}
 	}
-	fmt.Fprintf(stdout, "visitors: %d\nevents: %d\n\npages\n", out.Total, out.TotalEvents)
-	if len(pages) == 0 {
-		fmt.Fprintln(stdout, "  (none)")
+	return days
+}
+
+func pagesFrom(hits []api.Hit) []statsPage {
+	if len(hits) == 0 {
+		return []statsPage{}
 	}
-	for _, p := range pages {
+	pages := make([]statsPage, len(hits))
+	for i, h := range hits {
+		pages[i] = statsPage{
+			Count:  h.Count,
+			PathID: h.PathID,
+			Path:   h.Path,
+			Event:  h.Event,
+			Title:  h.Title,
+			Max:    h.Max,
+			ByDay:  daysOrEmpty(h.Stats),
+		}
+	}
+	return pages
+}
+
+func writeStatsText(w io.Writer, out statsOut) {
+	fmt.Fprintf(w, "%s  %s\n", out.Code, out.URL)
+	if out.From != "" || out.To != "" {
+		fmt.Fprintf(w, "%s .. %s\n", blank(out.From), blank(out.To))
+	}
+	fmt.Fprintf(w, "visitors: %d\nevents: %d\nutc visitors: %d\n", out.Total, out.TotalEvents, out.TotalUTC)
+	for _, d := range out.ByDay {
+		fmt.Fprintf(w, "%s  %d\n", d.Day, d.Daily)
+	}
+	fmt.Fprintf(w, "\npages\n")
+	if len(out.Pages) == 0 {
+		fmt.Fprintln(w, "  (none)")
+	}
+	for _, p := range out.Pages {
 		label := p.Path
 		if p.Title != "" {
 			label += "  " + p.Title
@@ -453,22 +486,21 @@ func cmdStats(client *api.Client, opts options, token string, stdout io.Writer) 
 		if p.Event {
 			label += "  (event)"
 		}
-		fmt.Fprintf(stdout, "  %7d  %s\n", p.Count, label)
+		fmt.Fprintf(w, "  %7d  %s\n", p.Count, label)
 	}
-	if hits.More {
-		fmt.Fprintln(stdout, "  more pages exist; raise --top")
+	if out.MorePages {
+		fmt.Fprintln(w, "  more pages exist; raise --top")
 	}
-	fmt.Fprintln(stdout, "\nreferrers")
-	if len(referrers) == 0 {
-		fmt.Fprintln(stdout, "  (none)")
+	fmt.Fprintln(w, "\nreferrers")
+	if len(out.Referrers) == 0 {
+		fmt.Fprintln(w, "  (none)")
 	}
-	for _, r := range referrers {
-		fmt.Fprintf(stdout, "  %7d  %s\n", r.Count, r.Name)
+	for _, r := range out.Referrers {
+		fmt.Fprintf(w, "  %7d  %s\n", r.Count, r.Name)
 	}
-	if refs.More {
-		fmt.Fprintln(stdout, "  more referrers exist; raise --top")
+	if out.MoreReferrers {
+		fmt.Fprintln(w, "  more referrers exist; raise --top")
 	}
-	return nil
 }
 
 func cmdExport(client *api.Client, opts options, token string, stdout, stderr io.Writer) error {
@@ -594,18 +626,29 @@ func siteRowFrom(base string, s api.Site) siteRow {
 	}
 }
 
+type statsPage struct {
+	Count  int           `json:"count"`
+	PathID int64         `json:"path_id"`
+	Path   string        `json:"path"`
+	Event  bool          `json:"event"`
+	Title  string        `json:"title"`
+	Max    int           `json:"max"`
+	ByDay  []api.DayStat `json:"by_day"`
+}
+
 type statsOut struct {
-	Code          string    `json:"code"`
-	URL           string    `json:"url"`
-	From          string    `json:"from,omitempty"`
-	To            string    `json:"to,omitempty"`
-	Total         int       `json:"total"`
-	TotalEvents   int       `json:"total_events"`
-	TotalUTC      int       `json:"total_utc"`
-	Pages         []api.Hit `json:"pages"`
-	MorePages     bool      `json:"more_pages"`
-	Referrers     []api.Ref `json:"referrers"`
-	MoreReferrers bool      `json:"more_referrers"`
+	Code          string        `json:"code"`
+	URL           string        `json:"url"`
+	From          string        `json:"from,omitempty"`
+	To            string        `json:"to,omitempty"`
+	Total         int           `json:"total"`
+	TotalEvents   int           `json:"total_events"`
+	TotalUTC      int           `json:"total_utc"`
+	ByDay         []api.DayStat `json:"by_day"`
+	Pages         []statsPage   `json:"pages"`
+	MorePages     bool          `json:"more_pages"`
+	Referrers     []api.Ref     `json:"referrers"`
+	MoreReferrers bool          `json:"more_referrers"`
 }
 
 func dashboardURL(apiBase, code string, cname *string) string {
@@ -813,9 +856,11 @@ Commands:
       With a self-hosted --url, the script is loaded from that origin.
 
   stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N]
-      Total visitors, top pages, and top referrers.
+      Total visitors, the daily series, top pages, and top referrers.
       Dates are inclusive UTC days. Omitted dates use the API default
       (about the last 7 days). --top is 1 to 100 and defaults to 10.
+      Text prints visitors, events, utc visitors, and one day and daily
+      count per line. Hourly counts are included in JSON only.
 
   export <code> [--out FILE]
       Start a CSV export, wait until it is ready, and download it.
