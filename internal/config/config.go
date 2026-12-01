@@ -4,6 +4,7 @@ package config
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -46,18 +47,51 @@ func load(goos string, getenv func(string) string) (Config, error) {
 	return cfg, nil
 }
 
+// LoadSnippet reads configuration for the snippet command.
+// A missing file yields an empty URL. An unset HOME or APPDATA, and a Unix
+// config file readable by group or other, also yield an empty URL and no
+// error so the caller can use https://<code>.goatcounter.com. Any other
+// error from a trusted file is returned. A mode that is not readable by
+// group or other, including 0600, still supplies url=.
+func LoadSnippet(getenv func(string) string) (Config, error) {
+	return loadSnippet(runtime.GOOS, getenv)
+}
+
+func loadSnippet(goos string, getenv func(string) string) (Config, error) {
+	cfg, err := load(goos, getenv)
+	if err == nil {
+		return cfg, nil
+	}
+	var pathErr pathError
+	var loose looseError
+	if errors.As(err, &pathErr) || errors.As(err, &loose) {
+		return Config{}, nil
+	}
+	return Config{}, err
+}
+
+type pathError struct{ msg string }
+
+func (e pathError) Error() string { return e.msg }
+
+type looseError struct{ path string }
+
+func (e looseError) Error() string {
+	return fmt.Sprintf("config file %s is readable by group or other; run: chmod 0600 %s", e.path, e.path)
+}
+
 // Path is ~/.config/goatcounter/config, or %APPDATA%\goatcounter\config on Windows.
 func Path(goos string, getenv func(string) string) (string, error) {
 	if goos == "windows" {
 		appdata := getenv("APPDATA")
 		if appdata == "" {
-			return "", fmt.Errorf("APPDATA is not set; the config file is %%APPDATA%%\\goatcounter\\config")
+			return "", pathError{msg: `APPDATA is not set; the config file is %APPDATA%\goatcounter\config`}
 		}
 		return filepath.Join(appdata, "goatcounter", "config"), nil
 	}
 	home := getenv("HOME")
 	if home == "" {
-		return "", fmt.Errorf("HOME is not set; the config file is ~/.config/goatcounter/config")
+		return "", pathError{msg: "HOME is not set; the config file is ~/.config/goatcounter/config"}
 	}
 	return filepath.Join(home, ".config", "goatcounter", "config"), nil
 }
@@ -74,7 +108,7 @@ func readFile(goos, path string) (token, apiURL string, found bool, err error) {
 		return "", "", false, fmt.Errorf("config file %s is a directory", path)
 	}
 	if goos != "windows" && info.Mode().Perm()&0o077 != 0 {
-		return "", "", false, fmt.Errorf("config file %s is readable by group or other; run: chmod 0600 %s", path, path)
+		return "", "", false, looseError{path: path}
 	}
 	f, err := os.Open(path)
 	if err != nil {

@@ -46,6 +46,8 @@ Pin a version with `GCLI_VERSION=v0.1.0`.
 go install github.com/WillCraig/goatcounter-cli/cmd/gcli@latest
 ```
 
+`gcli --version` prints the module version from that install. A local `go build` may print `(devel)`. A release binary prints the tag GoReleaser linked in.
+
 ## Configure
 
 Create an API key in GoatCounter (`username menu → API`). The token is read from the environment or from a config file. It is not accepted as a flag.
@@ -101,7 +103,7 @@ gcli export myblog --out hits.csv
 
 `--json` prints one JSON document on stdout. Errors are a JSON object on stderr (`error`, `exit_code`).
 
-`snippet` does not call the network and does not need a token. On goatcounter.com the script loads `count.js` from `gc.zgo.at`. With a self-hosted `--url`, it loads `count.js` from that origin.
+`snippet` does not call the network and does not need a token. On goatcounter.com the script loads `count.js` from `gc.zgo.at`. With a self-hosted `--url`, it loads `count.js` from that origin. `--url` skips the config file. Without `--url`, a missing file, an unset home directory, or a config file readable by group or other falls back to `https://<code>.goatcounter.com`. A mode `0600` file still supplies `url=`.
 
 `stats` prints GoatCounter's visitor total (GoatCounter counts visitors, not every raw page load), `utc visitors` (`total_utc`), one line per day from the API series (`day`, then that day's `daily` count, unchanged), the top pages from `/api/v0/stats/hits`, and the top referrers from `/api/v0/stats/toprefs`. Text referrers include `ref_scheme` when the API sends it. JSON adds `by_day` on the document and `by_day` plus `max` on each page, using the API's day field names. Hourly counts stay in JSON. Dates are inclusive UTC days (`YYYY-MM-DD`). Omitted dates use the API default of about the last 7 days. `--top` is 1 to 100 and defaults to 10. The total, hits, and referrer calls still run first, and nothing is written until every stats call succeeds. `--path` limits totals, pages, and any `--with` breakdown to one path string, which has to match the `path` field already printed. Referrers then come from that path instead of the site-wide list. A path with no visitors exits 0 and does not invent a path id. `--with` adds serial calls for a comma-separated subset of `browsers`, `systems`, `locations`, `languages`, `sizes`, and `campaigns`. `toprefs` is rejected because referrers are already fetched. `sizes` is printed as the buckets the API returns. JSON puts those pages under `breakdowns`. A 429 waits for `X-Rate-Limit-Reset` seconds (one second when the header is missing) and retries that call twice. A reset above 30 seconds fails.
 

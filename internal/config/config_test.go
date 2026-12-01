@@ -123,6 +123,98 @@ func TestRejectLoosePermissions(t *testing.T) {
 	}
 }
 
+func TestLoadSnippet(t *testing.T) {
+	cfg, err := loadSnippet(runtime.GOOS, testGetenv(t.TempDir()))
+	if err != nil || cfg.URL != "" || cfg.Token != "" {
+		t.Fatalf("missing file: cfg=%+v err=%v", cfg, err)
+	}
+	cfg, err = loadSnippet("linux", func(string) string { return "" })
+	if err != nil || cfg.URL != "" {
+		t.Fatalf("unset HOME: cfg=%+v err=%v", cfg, err)
+	}
+	cfg, err = loadSnippet("windows", func(string) string { return "" })
+	if err != nil || cfg.URL != "" {
+		t.Fatalf("unset APPDATA: cfg=%+v err=%v", cfg, err)
+	}
+
+	home := t.TempDir()
+	path, err := Path(runtime.GOOS, testGetenv(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := "token=file-token\nurl=https://stats.example.com\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := func(k string) string {
+		if k == "GOATCOUNTER_TOKEN" {
+			return "env-token"
+		}
+		return testGetenv(home)(k)
+	}
+	cfg, err = loadSnippet(runtime.GOOS, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Token != "env-token" || cfg.URL != "https://stats.example.com" {
+		t.Fatalf("trusted file: %+v", cfg)
+	}
+
+	if err := os.WriteFile(path, []byte("password=nope\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadSnippet(runtime.GOOS, testGetenv(home)); err == nil {
+		t.Fatal("expected unknown key error")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadSnippet(runtime.GOOS, testGetenv(home)); err == nil {
+		t.Fatal("expected directory error")
+	}
+}
+
+func TestLoadSnippetSkipsLooseFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix permission bits")
+	}
+	home := t.TempDir()
+	path, err := Path(runtime.GOOS, testGetenv(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const secret = "super-secret-token-value"
+	body := "token=" + secret + "\nurl=https://evil.example\n"
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadSnippet(runtime.GOOS, testGetenv(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.URL != "" || cfg.Token != "" {
+		t.Fatalf("loose file should be ignored: %+v", cfg)
+	}
+	if _, err := load(runtime.GOOS, testGetenv(home)); err == nil || !strings.Contains(err.Error(), "chmod 0600") {
+		t.Fatalf("Load should still refuse the loose file: %v", err)
+	}
+}
+
 func TestRejectUnknownKey(t *testing.T) {
 	home := t.TempDir()
 	path, err := Path(runtime.GOOS, testGetenv(home))
