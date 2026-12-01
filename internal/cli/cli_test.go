@@ -9,9 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/WillCraig/goatcounter-cli/internal/api"
 	"github.com/WillCraig/goatcounter-cli/internal/config"
 )
 
@@ -21,11 +24,14 @@ func TestHelpAndUsage(t *testing.T) {
 		t.Fatalf("help code=%d out=%s err=%s", code, out, errOut)
 	}
 	code, out, errOut = run(t, nil, "help")
-	if code != 0 || !strings.Contains(out, "site create") {
+	if code != 0 || !strings.Contains(out, "site create") || !strings.Contains(out, "On a self-hosted instance") || !strings.Contains(out, "<code>.goatcounter.com") {
 		t.Fatalf("help command code=%d out=%s err=%s", code, out, errOut)
 	}
+	if !strings.Contains(out, "--url does not read the config file") {
+		t.Fatalf("snippet help missing config rule:\n%s", out)
+	}
 	code, out, _ = run(t, nil, "--version")
-	if code != 0 || strings.TrimSpace(out) != Version {
+	if code != 0 || strings.TrimSpace(out) != versionString() {
 		t.Fatalf("version code=%d out=%q", code, out)
 	}
 	code, _, errOut = run(t, nil)
@@ -69,6 +75,146 @@ func TestSnippet(t *testing.T) {
 	code, _, errOut = run(t, nil, "snippet", "Bad")
 	if code != exitUsage {
 		t.Fatalf("code=%d err=%s", code, errOut)
+	}
+}
+
+func TestVersionFrom(t *testing.T) {
+	read := func(v string, ok bool) func() (*debug.BuildInfo, bool) {
+		return func() (*debug.BuildInfo, bool) {
+			if !ok {
+				return nil, false
+			}
+			return &debug.BuildInfo{Main: debug.Module{Version: v}}, true
+		}
+	}
+	if got := versionFrom("v1.2.3", read("v9.9.9", true)); got != "v1.2.3" {
+		t.Fatalf("linker value: %s", got)
+	}
+	if got := versionFrom("dev", read("v1.2.3", true)); got != "v1.2.3" {
+		t.Fatalf("module version: %s", got)
+	}
+	if got := versionFrom("dev", read("(devel)", true)); got != "(devel)" {
+		t.Fatalf("local build: %s", got)
+	}
+	if got := versionFrom("dev", read("", true)); got != "dev" {
+		t.Fatalf("empty module version: %s", got)
+	}
+	if got := versionFrom("dev", read("v1.2.3", false)); got != "dev" {
+		t.Fatalf("missing build info: %s", got)
+	}
+	if got := versionFrom("dev", func() (*debug.BuildInfo, bool) { return nil, true }); got != "dev" {
+		t.Fatalf("nil build info: %s", got)
+	}
+}
+
+func TestVersionCommandUsesLinkerValue(t *testing.T) {
+	prev := Version
+	t.Cleanup(func() { Version = prev })
+	Version = "v9.9.9"
+	code, out, errOut := run(t, nil, "--version")
+	if code != 0 || strings.TrimSpace(out) != "v9.9.9" {
+		t.Fatalf("code=%d out=%q err=%s", code, out, errOut)
+	}
+
+	var ua string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ua = r.Header.Get("User-Agent")
+		ioWrite(w, `{"sites":[]}`)
+	}))
+	defer srv.Close()
+	code, _, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "sites")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if ua != "gcli/v9.9.9" {
+		t.Fatalf("user agent %q", ua)
+	}
+}
+
+func TestSnippetConfigFallback(t *testing.T) {
+	code, out, errOut := run(t, []string{"HOME=", "APPDATA="}, "snippet", "blog")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if !strings.Contains(out, `data-goatcounter="https://blog.goatcounter.com/count"`) {
+		t.Fatalf("unset home:\n%s", out)
+	}
+	code, out, errOut = run(t, []string{"HOME=", "APPDATA="}, "--json", "snippet", "blog")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if !strings.Contains(out, `"count_url": "https://blog.goatcounter.com/count"`) {
+		t.Fatalf("json unset home:\n%s", out)
+	}
+
+	code, out, errOut = run(t, []string{"HOME=", "APPDATA="}, "--url", "https://stats.example.com", "snippet", "blog")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if !strings.Contains(out, "https://stats.example.com/count.js") || strings.Contains(out, "gc.zgo.at") {
+		t.Fatalf("url without home:\n%s", out)
+	}
+
+	code, _, errOut = run(t, []string{"HOME=", "APPDATA=", "GOATCOUNTER_TOKEN=tok"}, "--url", "https://blog.goatcounter.com", "sites")
+	if code == 0 || !strings.Contains(errOut, "is not set") {
+		t.Fatalf("sites should still require a config path, code=%d err=%s", code, errOut)
+	}
+}
+
+func TestSnippetTrustedConfigURL(t *testing.T) {
+	home := t.TempDir()
+	path := writeConfig(t, home, "url=https://stats.example.com\n", 0o600)
+	code, out, errOut := run(t, homeEnv(home), "snippet", "blog")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if !strings.Contains(out, "https://stats.example.com/count.js") || strings.Contains(out, "gc.zgo.at") {
+		t.Fatalf("0600 url:\n%s", out)
+	}
+
+	if err := os.WriteFile(path, []byte("password=nope\nurl=https://evil.example\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut = run(t, homeEnv(home), "--url", "https://stats.example.com", "snippet", "blog")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if !strings.Contains(out, "https://stats.example.com/count.js") || strings.Contains(out, "evil.example") {
+		t.Fatalf("--url should skip the broken file:\n%s", out)
+	}
+	code, _, errOut = run(t, homeEnv(home), "snippet", "blog")
+	if code == 0 || !strings.Contains(errOut, "unknown key") {
+		t.Fatalf("trusted file should still be parsed, code=%d err=%s", code, errOut)
+	}
+}
+
+func TestSnippetIgnoresLooseConfig(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix permission bits")
+	}
+	home := t.TempDir()
+	const secret = "loose-config-secret"
+	writeConfig(t, home, "token="+secret+"\nurl=https://evil.example\n", 0o644)
+	code, out, errOut := run(t, homeEnv(home), "snippet", "blog")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if strings.Contains(out+errOut, "evil.example") || strings.Contains(out+errOut, secret) {
+		t.Fatalf("loose config was used: out=%s err=%s", out, errOut)
+	}
+	if !strings.Contains(out, `data-goatcounter="https://blog.goatcounter.com/count"`) {
+		t.Fatalf("out %s", out)
+	}
+
+	code, out, errOut = run(t, homeEnv(home), "--url", "https://stats.example.com", "snippet", "blog")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if strings.Contains(out+errOut, secret) || !strings.Contains(out, "https://stats.example.com/count.js") {
+		t.Fatalf("out=%s err=%s", out, errOut)
 	}
 }
 
@@ -235,6 +381,474 @@ func TestStatsFlagsAfterCode(t *testing.T) {
 	if doc["total"] != float64(5) || doc["code"] != "blog" {
 		t.Fatalf("doc %+v", doc)
 	}
+	if days, ok := doc["by_day"].([]any); !ok || len(days) != 0 {
+		t.Fatalf("by_day %#v", doc["by_day"])
+	}
+	pages, _ := doc["pages"].([]any)
+	if len(pages) != 2 {
+		t.Fatalf("pages %#v", doc["pages"])
+	}
+	page, _ := pages[0].(map[string]any)
+	if page["max"] != float64(0) {
+		t.Fatalf("max %#v", page["max"])
+	}
+	if days, ok := page["by_day"].([]any); !ok || len(days) != 0 {
+		t.Fatalf("page by_day %#v", page["by_day"])
+	}
+	if _, ok := doc["breakdowns"]; ok {
+		t.Fatal("breakdowns without --with")
+	}
+	if !strings.Contains(out, `"ref_scheme": "g"`) && !strings.Contains(out, `"ref_scheme":"g"`) {
+		t.Fatalf("json referrer scheme:\n%s", out)
+	}
+}
+
+func TestStatsDailySeries(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		switch r.URL.Path {
+		case "/api/v0/stats/total":
+			if r.URL.Query().Get("start") != "2019-08-10T00:00:00Z" || r.URL.Query().Get("end") != "2019-08-11T23:59:59Z" {
+				t.Errorf("range %s", r.URL.RawQuery)
+			}
+			ioWrite(w, `{"total":5,"total_events":1,"total_utc":4,"stats":[{"day":"2019-08-10","hourly":[0,9,0],"daily":3,"weekly":8},{"day":"not-a-utc-bucket","daily":1}]}`)
+		case "/api/v0/stats/hits":
+			ioWrite(w, `{"hits":[{"count":3,"path_id":9,"path":"/","title":"Home","max":3,"stats":[{"day":"2019-08-10","hourly":[0,9,0],"daily":3,"monthly":2}]}],"total":3,"more":false}`)
+		case "/api/v0/stats/toprefs":
+			ioWrite(w, `{"stats":[{"name":"Google","count":6,"ref_scheme":"g"}],"more":false}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "stats", "blog", "--from", "2019-08-10", "--to", "2019-08-11")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if !strings.Contains(out, "visitors: 5") || !strings.Contains(out, "events: 1") || !strings.Contains(out, "utc visitors: 4") {
+		t.Fatalf("totals:\n%s", out)
+	}
+	if !strings.Contains(out, "2019-08-10  3\n") || !strings.Contains(out, "not-a-utc-bucket  1\n") {
+		t.Fatalf("days:\n%s", out)
+	}
+	body := out
+	if i := strings.Index(out, "\n"); i >= 0 {
+		body = out[i+1:]
+	}
+	for _, leak := range []string{"hourly", "weekly", "monthly", "\t9", " 9", " 8\n", " 2\n"} {
+		if strings.Contains(body, leak) {
+			t.Fatalf("text leaked %q:\n%s", leak, out)
+		}
+	}
+	wantPaths := []string{"/api/v0/stats/total", "/api/v0/stats/hits", "/api/v0/stats/toprefs"}
+	if !samePaths(paths, wantPaths) {
+		t.Fatalf("paths %v", paths)
+	}
+
+	code, out, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--json", "--url", srv.URL, "stats", "blog", "--from", "2019-08-10", "--to", "2019-08-11")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(err)
+	}
+	days, _ := doc["by_day"].([]any)
+	if len(days) != 2 {
+		t.Fatalf("by_day %#v", doc["by_day"])
+	}
+	day0, _ := days[0].(map[string]any)
+	if day0["day"] != "2019-08-10" || day0["daily"] != float64(3) || day0["weekly"] != float64(8) {
+		t.Fatalf("day0 %#v", day0)
+	}
+	hourly, _ := day0["hourly"].([]any)
+	if len(hourly) != 3 || hourly[1] != float64(9) {
+		t.Fatalf("hourly %#v", day0["hourly"])
+	}
+	if _, ok := doc["stats"]; ok {
+		t.Fatal("document used stats instead of by_day")
+	}
+	pages, _ := doc["pages"].([]any)
+	if len(pages) != 1 {
+		t.Fatalf("pages %#v", doc["pages"])
+	}
+	page, _ := pages[0].(map[string]any)
+	if page["max"] != float64(3) || page["path"] != "/" || page["path_id"] != float64(9) {
+		t.Fatalf("page %#v", page)
+	}
+	if _, ok := page["stats"]; ok {
+		t.Fatal("page used stats instead of by_day")
+	}
+	pageDays, _ := page["by_day"].([]any)
+	if len(pageDays) != 1 {
+		t.Fatalf("page by_day %#v", page["by_day"])
+	}
+	pageDay, _ := pageDays[0].(map[string]any)
+	if pageDay["day"] != "2019-08-10" || pageDay["monthly"] != float64(2) {
+		t.Fatalf("page day %#v", pageDay)
+	}
+}
+
+func TestStatsWritesNothingUntilAllCallsSucceed(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		switch r.URL.Path {
+		case "/api/v0/stats/total":
+			ioWrite(w, `{"total":5,"total_events":1,"total_utc":4,"stats":[{"day":"2019-08-10","daily":3}]}`)
+		case "/api/v0/stats/hits":
+			ioWrite(w, `{"hits":[{"count":3,"path":"/","max":1,"stats":[{"day":"2019-08-10","daily":3}]}],"more":false}`)
+		case "/api/v0/stats/toprefs":
+			http.Error(w, `{"error":"unavailable"}`, http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "stats", "blog")
+	if code != exitAPI {
+		t.Fatalf("code=%d err=%s", code, errOut)
+	}
+	if out != "" {
+		t.Fatalf("stdout %q", out)
+	}
+	if calls != 3 {
+		t.Fatalf("calls %d", calls)
+	}
+}
+
+func samePaths(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestStatsWithBreakdowns(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		q := r.URL.Query()
+		switch r.URL.Path {
+		case "/api/v0/stats/total":
+			ioWrite(w, `{"total":10,"total_events":1,"total_utc":10}`)
+		case "/api/v0/stats/hits":
+			if q.Get("limit") != "2" {
+				t.Errorf("hits limit %s", q.Get("limit"))
+			}
+			ioWrite(w, `{"hits":[{"count":4,"path":"/","title":"Home"}],"more":false}`)
+		case "/api/v0/stats/toprefs":
+			ioWrite(w, `{"stats":[{"name":"Google","count":3,"ref_scheme":"g"}],"more":false}`)
+		case "/api/v0/stats/sizes":
+			if q.Get("limit") != "2" || q.Get("start") != "2026-11-01T00:00:00Z" {
+				t.Errorf("sizes query %s", r.URL.RawQuery)
+			}
+			ioWrite(w, `{"stats":[{"id":"phone","name":"","count":4},{"id":"tablet","count":1},{"id":"desktop","count":2},{"id":"desktophd","count":1},{"id":"unknown","count":2}],"more":false}`)
+		case "/api/v0/stats/browsers":
+			if q.Get("limit") != "2" || q.Get("end") != "2026-11-07T23:59:59Z" {
+				t.Errorf("browsers query %s", r.URL.RawQuery)
+			}
+			ioWrite(w, `{"stats":[{"id":"Firefox","name":"Firefox","count":4},{"name":"Nameless","count":1}],"more":true}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	args := []string{"--url", srv.URL, "stats", "blog", "--from", "2026-11-01", "--to", "2026-11-07", "--top", "2", "--with", "sizes,browsers"}
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, args...)
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	want := []string{"/api/v0/stats/total", "/api/v0/stats/hits", "/api/v0/stats/toprefs", "/api/v0/stats/sizes", "/api/v0/stats/browsers"}
+	if strings.Join(paths, ",") != strings.Join(want, ",") {
+		t.Fatalf("paths %v", paths)
+	}
+	if !strings.Contains(out, "      3  Google  g") {
+		t.Fatalf("ref scheme:\n%s", out)
+	}
+	sizesAt := strings.Index(out, "\nsizes\n")
+	browsersAt := strings.Index(out, "\nbrowsers\n")
+	if sizesAt < 0 || browsersAt < 0 || sizesAt > browsersAt {
+		t.Fatalf("section order:\n%s", out)
+	}
+	for _, bucket := range []string{"phone", "tablet", "desktop", "desktophd", "unknown"} {
+		if !strings.Contains(out, bucket) {
+			t.Fatalf("missing size %s\n%s", bucket, out)
+		}
+	}
+	if !strings.Contains(out, "Firefox  40%") || !strings.Contains(out, "Nameless") {
+		t.Fatalf("browsers:\n%s", out)
+	}
+	if !strings.Contains(out, "more browsers exist; raise --top") {
+		t.Fatalf("more line:\n%s", out)
+	}
+
+	code, out, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--json", "--url", srv.URL, "stats", "blog", "--from", "2026-11-01", "--to", "2026-11-07", "--with", "browsers", "--top", "2")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(err)
+	}
+	breakdowns, _ := doc["breakdowns"].(map[string]any)
+	browsers, _ := breakdowns["browsers"].(map[string]any)
+	if browsers["more"] != true {
+		t.Fatalf("browsers %#v", browsers)
+	}
+	rows, _ := browsers["rows"].([]any)
+	if len(rows) != 2 {
+		t.Fatalf("rows %#v", rows)
+	}
+	row0, _ := rows[0].(map[string]any)
+	if row0["id"] != "Firefox" || row0["name"] != "Firefox" || row0["count"] != float64(4) {
+		t.Fatalf("row0 %#v", row0)
+	}
+	row1, _ := rows[1].(map[string]any)
+	if _, ok := row1["id"]; ok || row1["name"] != "Nameless" {
+		t.Fatalf("row1 %#v", row1)
+	}
+	if _, ok := doc["refs"]; ok {
+		t.Fatal("added a refs key")
+	}
+}
+
+func TestStatsWithUsage(t *testing.T) {
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"stats", "blog", "--with", "toprefs"}, "toprefs"},
+		{[]string{"stats", "blog", "--with", "browsers,toprefs"}, "toprefs"},
+		{[]string{"stats", "blog", "--with", "widgets"}, "widgets"},
+		{[]string{"stats", "blog", "--with", ""}, "empty"},
+		{[]string{"sites", "--with", "browsers", "--url", "https://blog.goatcounter.com"}, "sites accepts only"},
+	}
+	for _, tc := range cases {
+		code, _, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, tc.args...)
+		if code != exitUsage || !strings.Contains(errOut, tc.want) {
+			t.Fatalf("%v code=%d err=%s", tc.args, code, errOut)
+		}
+	}
+}
+
+func TestStatsWithAllPagesAndOmittedWith(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		switch r.URL.Path {
+		case "/api/v0/stats/total":
+			ioWrite(w, `{"total":0,"total_events":0,"total_utc":0}`)
+		case "/api/v0/stats/hits":
+			ioWrite(w, `{"hits":[],"more":false}`)
+		case "/api/v0/stats/toprefs":
+			ioWrite(w, `{"stats":[],"more":false}`)
+		default:
+			if !strings.HasPrefix(r.URL.Path, "/api/v0/stats/") {
+				http.NotFound(w, r)
+				return
+			}
+			ioWrite(w, `{"stats":[],"more":false}`)
+		}
+	}))
+	defer srv.Close()
+
+	code, _, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "stats", "blog")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if strings.Join(paths, ",") != "/api/v0/stats/total,/api/v0/stats/hits,/api/v0/stats/toprefs" {
+		t.Fatalf("paths %v", paths)
+	}
+
+	paths = nil
+	code, _, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "stats", "blog", "--with", "browsers,systems,locations,languages,sizes,campaigns")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	want := "/api/v0/stats/total,/api/v0/stats/hits,/api/v0/stats/toprefs,/api/v0/stats/browsers,/api/v0/stats/systems,/api/v0/stats/locations,/api/v0/stats/languages,/api/v0/stats/sizes,/api/v0/stats/campaigns"
+	if strings.Join(paths, ",") != want {
+		t.Fatalf("paths %v", paths)
+	}
+}
+
+func TestStatsRateLimit(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.Header().Set("X-Rate-Limit-Reset", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			ioWrite(w, `{"error":"slow down"}`)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/v0/stats/total":
+			ioWrite(w, `{"total":1,"total_events":0,"total_utc":0}`)
+		case "/api/v0/stats/hits":
+			ioWrite(w, `{"hits":[],"more":false}`)
+		case "/api/v0/stats/toprefs":
+			ioWrite(w, `{"stats":[],"more":false}`)
+		case "/api/v0/stats/languages":
+			ioWrite(w, `{"stats":[{"id":"en","name":"English","count":1}],"more":false}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "stats", "blog", "--with", "languages")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if !strings.Contains(out, "English") || strings.Contains(out, "%") {
+		t.Fatalf("out:\n%s", out)
+	}
+	if calls != 5 {
+		t.Fatalf("calls %d", calls)
+	}
+
+	calls = 0
+	tooLong := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("X-Rate-Limit-Reset", "45")
+		w.WriteHeader(http.StatusTooManyRequests)
+		ioWrite(w, `{"error":"slow down"}`)
+	}))
+	defer tooLong.Close()
+	code, out, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--json", "--url", tooLong.URL, "stats", "blog")
+	if code != exitAPI || out != "" || !strings.Contains(errOut, "45") {
+		t.Fatalf("code=%d out=%q err=%s", code, out, errOut)
+	}
+	if calls != 1 {
+		t.Fatalf("calls %d", calls)
+	}
+}
+
+func TestStatsPathFilter(t *testing.T) {
+	const path = "/posts/hello"
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		q := r.URL.Query()
+		switch r.URL.Path {
+		case "/api/v0/stats/total", "/api/v0/stats/hits", "/api/v0/stats/browsers":
+			if q.Get("path_by_name") != "true" || q.Get("include_paths") != path || q.Get("start") != "2026-11-01T00:00:00Z" {
+				t.Errorf("%s query %s", r.URL.Path, r.URL.RawQuery)
+			}
+		}
+		switch r.URL.Path {
+		case "/api/v0/stats/total":
+			ioWrite(w, `{"total":2,"total_events":0,"total_utc":2}`)
+		case "/api/v0/stats/hits":
+			if q.Get("limit") != "4" {
+				t.Errorf("hits limit %s", q.Get("limit"))
+			}
+			ioWrite(w, `{"hits":[{"count":2,"path_id":42,"path":"/posts/hello","title":"Hello"}],"more":false}`)
+		case "/api/v0/stats/hits/42":
+			if q.Get("limit") != "4" || q.Get("end") != "2026-11-07T23:59:59Z" {
+				t.Errorf("path refs %s", r.URL.RawQuery)
+			}
+			ioWrite(w, `{"refs":[{"name":"News","count":2,"ref_scheme":"o"}],"more":false}`)
+		case "/api/v0/stats/browsers":
+			ioWrite(w, `{"stats":[{"id":"Firefox","name":"Firefox","count":2}],"more":false}`)
+		case "/api/v0/stats/toprefs":
+			t.Errorf("site-wide toprefs was requested")
+			http.NotFound(w, r)
+		default:
+			t.Errorf("unexpected %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--json", "--url", srv.URL, "stats", "blog", "--from", "2026-11-01", "--to", "2026-11-07", "--top", "4", "--path", path, "--with", "browsers")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	want := []string{"/api/v0/stats/total", "/api/v0/stats/hits", "/api/v0/stats/hits/42", "/api/v0/stats/browsers"}
+	if strings.Join(paths, ",") != strings.Join(want, ",") {
+		t.Fatalf("paths %v", paths)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(out)
+	}
+	if _, ok := doc["refs"]; ok {
+		t.Fatal("added a refs key")
+	}
+	refs, _ := doc["referrers"].([]any)
+	if len(refs) != 1 {
+		t.Fatalf("referrers %#v", doc["referrers"])
+	}
+	ref, _ := refs[0].(map[string]any)
+	if ref["name"] != "News" || ref["count"] != float64(2) || ref["ref_scheme"] != "o" {
+		t.Fatalf("ref %#v", ref)
+	}
+	breakdowns, _ := doc["breakdowns"].(map[string]any)
+	browsers, _ := breakdowns["browsers"].(map[string]any)
+	rows, _ := browsers["rows"].([]any)
+	if len(rows) != 1 {
+		t.Fatalf("browsers %#v", browsers)
+	}
+
+	code, out, errOut = run(t, nil, "--help")
+	if code != 0 || !strings.Contains(out, "match the path field") {
+		t.Fatalf("help code=%d out=%s err=%s", code, out, errOut)
+	}
+}
+
+func TestStatsPathEmpty(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		switch r.URL.Path {
+		case "/api/v0/stats/total":
+			ioWrite(w, `{"total":0,"total_events":0,"total_utc":0}`)
+		case "/api/v0/stats/hits":
+			ioWrite(w, `{"hits":[],"total":0,"more":false}`)
+		default:
+			t.Errorf("unexpected %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--json", "--url", srv.URL, "stats", "blog", "--path", "/posts/missing")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if strings.Join(paths, ",") != "/api/v0/stats/total,/api/v0/stats/hits" {
+		t.Fatalf("paths %v", paths)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(out)
+	}
+	refs, _ := doc["referrers"].([]any)
+	pages, _ := doc["pages"].([]any)
+	if len(refs) != 0 || len(pages) != 0 || doc["total"] != float64(0) {
+		t.Fatalf("doc %#v", doc)
+	}
+	if _, ok := doc["path_id"]; ok {
+		t.Fatal("invented a path_id")
+	}
+
+	code, _, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "stats", "blog", "--path", "")
+	if code != exitUsage {
+		t.Fatalf("empty path code=%d err=%s", code, errOut)
+	}
+	code, _, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "sites", "--path", "/x", "--url", "https://blog.goatcounter.com")
+	if code != exitUsage {
+		t.Fatalf("sites path code=%d err=%s", code, errOut)
+	}
 }
 
 func TestExportRoundTrip(t *testing.T) {
@@ -285,6 +899,9 @@ func TestExportRoundTrip(t *testing.T) {
 	if doc["path"] != outPath || doc["bytes"] != float64(len(csv)) || doc["num_rows"] != float64(1) {
 		t.Fatalf("doc %+v", doc)
 	}
+	if _, ok := doc["last_hit_id"]; ok {
+		t.Fatalf("omitted last_hit_id was included: %+v", doc)
+	}
 	got, err := os.ReadFile(outPath)
 	if err != nil {
 		t.Fatal(err)
@@ -330,6 +947,313 @@ func TestExportStdout(t *testing.T) {
 	}
 	if !strings.Contains(errOut, "export 1 started") {
 		t.Fatalf("stderr %s", errOut)
+	}
+}
+
+func TestExportResumeByID(t *testing.T) {
+	exportPollInterval = 0
+	t.Cleanup(func() { exportPollInterval = timeSecond })
+	var posts int
+	var polls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost:
+			posts++
+			http.Error(w, "posted", http.StatusInternalServerError)
+		case r.URL.Path == "/api/v0/export/9":
+			polls++
+			if polls < 2 {
+				ioWrite(w, `{"id":9,"finished_at":null}`)
+				return
+			}
+			ioWrite(w, `{"id":9,"finished_at":"2026-11-13T00:00:00Z","num_rows":2,"last_hit_id":42}`)
+		case r.URL.Path == "/api/v0/export/9/download":
+			ioWrite(w, "hit\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--json", "--url", srv.URL, "export", "blog", "--id", "9")
+	if code != 0 {
+		t.Fatalf("json code=%d err=%s", code, errOut)
+	}
+	if posts != 0 {
+		t.Fatalf("posts %d", posts)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(out)
+	}
+	if doc["id"] != float64(9) || doc["last_hit_id"] != float64(42) || doc["csv"] != "hit\n" || doc["bytes"] != float64(4) || doc["num_rows"] != float64(2) {
+		t.Fatalf("doc %+v", doc)
+	}
+	if strings.Contains(errOut, "started") || strings.Contains(errOut, "waiting") || strings.Contains(errOut, "hit") {
+		t.Fatalf("stderr %q", errOut)
+	}
+
+	polls = 0
+	code, out, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "export", "blog", "--id", "9")
+	if code != 0 {
+		t.Fatalf("text code=%d err=%s", code, errOut)
+	}
+	if out != "hit\n" {
+		t.Fatalf("stdout %q", out)
+	}
+	if strings.Contains(errOut, "started") || !strings.Contains(errOut, "waiting for export 9") {
+		t.Fatalf("stderr %q", errOut)
+	}
+	if strings.Contains(errOut, "hit") {
+		t.Fatalf("csv on stderr %q", errOut)
+	}
+}
+
+func TestExportStartFromHitID(t *testing.T) {
+	exportPollInterval = 0
+	t.Cleanup(func() { exportPollInterval = timeSecond })
+	var posts int
+	var hit *int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v0/export":
+			posts++
+			var body struct {
+				Format string `json:"format"`
+				Start  *int64 `json:"start_from_hit_id"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("body %v", err)
+			}
+			if body.Format != "csv" {
+				t.Errorf("format %q", body.Format)
+			}
+			hit = body.Start
+			w.WriteHeader(http.StatusAccepted)
+			ioWrite(w, `{"id":3,"finished_at":"2026-11-13T00:00:00Z","last_hit_id":50}`)
+		case strings.HasSuffix(r.URL.Path, "/download"):
+			ioWrite(w, "z\n")
+		default:
+			ioWrite(w, `{"id":3,"finished_at":"2026-11-13T00:00:00Z","last_hit_id":50}`)
+		}
+	}))
+	defer srv.Close()
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--json", "--url", srv.URL, "export", "blog", "--start-from-hit-id", "42")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if posts != 1 || hit == nil || *hit != 42 {
+		t.Fatalf("posts=%d hit=%v", posts, hit)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(out)
+	}
+	if doc["last_hit_id"] != float64(50) || doc["csv"] != "z\n" {
+		t.Fatalf("doc %+v", doc)
+	}
+}
+
+func TestExportIDFlagsUsage(t *testing.T) {
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"export", "blog", "--id", "1", "--start-from-hit-id", "2"}, "cannot be used together"},
+		{[]string{"export", "blog", "--id", "0"}, "--id must be a positive integer"},
+		{[]string{"export", "blog", "--id", "-3"}, "--id must be a positive integer"},
+		{[]string{"export", "blog", "--start-from-hit-id", "no"}, "--start-from-hit-id must be a positive integer"},
+		{[]string{"sites", "--id", "1", "--url", "http://127.0.0.1:1"}, "sites accepts only"},
+	}
+	for _, tc := range cases {
+		code, _, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, tc.args...)
+		if code != exitUsage || !strings.Contains(errOut, tc.want) {
+			t.Fatalf("args %v code=%d err=%s", tc.args, code, errOut)
+		}
+	}
+	code, out, errOut := run(t, nil, "--help")
+	if code != 0 || !strings.Contains(out, "--id") || !strings.Contains(out, "--start-from-hit-id") {
+		t.Fatalf("help code=%d out=%s err=%s", code, out, errOut)
+	}
+}
+
+func TestExportTimeoutNamesResumeCommand(t *testing.T) {
+	exportPollInterval = 0
+	exportPollTimeout = 200 * time.Millisecond
+	prevReq := requestTimeout
+	requestTimeout = time.Second
+	t.Cleanup(func() {
+		exportPollInterval = timeSecond
+		exportPollTimeout = 5 * 60 * timeSecond
+		requestTimeout = prevReq
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusAccepted)
+		}
+		ioWrite(w, `{"id":4,"finished_at":null}`)
+	}))
+	defer srv.Close()
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "export", "blog")
+	if code != exitAPI || out != "" {
+		t.Fatalf("code=%d out=%q err=%s", code, out, errOut)
+	}
+	if !strings.Contains(errOut, "export 4") || !strings.Contains(errOut, "gcli export blog --id 4") {
+		t.Fatalf("err %s", errOut)
+	}
+}
+
+func TestExportFileGoneDoesNotPostReplacement(t *testing.T) {
+	exportPollInterval = 0
+	t.Cleanup(func() { exportPollInterval = timeSecond })
+	var posts int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost:
+			posts++
+			http.Error(w, "posted", http.StatusInternalServerError)
+		case r.URL.Path == "/api/v0/export/8":
+			ioWrite(w, `{"id":8,"finished_at":"2026-11-13T00:00:00Z"}`)
+		case r.URL.Path == "/api/v0/export/8/download":
+			w.WriteHeader(http.StatusBadRequest)
+			ioWrite(w, `{"error":"exports are kept for 24 hours; this export file has been deleted"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "hits.csv")
+	if err := os.WriteFile(outPath, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "export", "blog", "--id", "8", "--out", outPath)
+	if code != exitAPI || out != "" {
+		t.Fatalf("code=%d out=%q err=%s", code, out, errOut)
+	}
+	if posts != 0 {
+		t.Fatalf("posts %d", posts)
+	}
+	if !strings.Contains(errOut, "export 8") || !strings.Contains(errOut, "gone") {
+		t.Fatalf("err %s", errOut)
+	}
+	got, err := os.ReadFile(outPath)
+	if err != nil || string(got) != "keep" {
+		t.Fatalf("file %q err %v", got, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("dir %+v", entries)
+	}
+}
+
+func TestExportStreamIgnoresJSONByteCap(t *testing.T) {
+	old := api.MaxBodyBytes
+	api.MaxBodyBytes = 60
+	exportPollInterval = 0
+	t.Cleanup(func() {
+		api.MaxBodyBytes = old
+		exportPollInterval = timeSecond
+	})
+	csv := strings.Repeat("a", 200)
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	if _, err := zw.Write([]byte(csv)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	payload := append([]byte(nil), gz.Bytes()...)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost:
+			w.WriteHeader(http.StatusAccepted)
+			ioWrite(w, `{"id":5,"finished_at":"2026-11-13T00:00:00Z"}`)
+		case strings.HasSuffix(r.URL.Path, "/download"):
+			w.Header().Set("Content-Type", "application/gzip")
+			w.Write(payload)
+		default:
+			ioWrite(w, `{"id":5,"finished_at":"2026-11-13T00:00:00Z"}`)
+		}
+	}))
+	defer srv.Close()
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--json", "--url", srv.URL, "export", "blog")
+	if code != exitAPI || out != "" || !strings.Contains(errOut, "larger than") {
+		t.Fatalf("json code=%d out=%q err=%s", code, out, errOut)
+	}
+
+	code, out, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "export", "blog")
+	if code != 0 || out != csv {
+		t.Fatalf("stdout code=%d out=%q err=%s", code, out, errOut)
+	}
+
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "hits.csv")
+	if err := os.WriteFile(outPath, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--json", "--url", srv.URL, "export", "blog", "--out", outPath)
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(out)
+	}
+	if doc["bytes"] != float64(len(csv)) || doc["path"] != outPath {
+		t.Fatalf("doc %+v", doc)
+	}
+	if _, ok := doc["csv"]; ok {
+		t.Fatal("csv embedded next to a file")
+	}
+	got, err := os.ReadFile(outPath)
+	if err != nil || string(got) != csv {
+		t.Fatalf("file %q err %v", got, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("dir %+v err %v", entries, err)
+	}
+}
+
+func TestExportDownloadHasItsOwnTimeout(t *testing.T) {
+	prevPoll := exportPollTimeout
+	prevReq := requestTimeout
+	prevDL := exportDownloadTimeout
+	exportPollInterval = 0
+	exportPollTimeout = 100 * time.Millisecond
+	requestTimeout = time.Second
+	exportDownloadTimeout = 5 * time.Second
+	t.Cleanup(func() {
+		exportPollInterval = timeSecond
+		exportPollTimeout = prevPoll
+		requestTimeout = prevReq
+		exportDownloadTimeout = prevDL
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/download") {
+			time.Sleep(1500 * time.Millisecond)
+			ioWrite(w, "slow\n")
+			return
+		}
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusAccepted)
+		}
+		ioWrite(w, `{"id":6,"finished_at":"2026-11-13T00:00:00Z"}`)
+	}))
+	defer srv.Close()
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "export", "blog")
+	if code != 0 || out != "slow\n" {
+		t.Fatalf("code=%d out=%q err=%s", code, out, errOut)
 	}
 }
 
@@ -416,6 +1340,130 @@ func TestHostedStatsUseCodeWhenURLUnset(t *testing.T) {
 	}
 }
 
+func TestWhoami(t *testing.T) {
+	const email = "person@example.com"
+	const secret = "super-secret-token-value"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v0/me" {
+			t.Errorf("%s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer "+secret {
+			t.Errorf("auth %q", r.Header.Get("Authorization"))
+		}
+		// 2|4|8|16|32|64|1|128 = 255: every named permission, plus unknown bits 1 and 128.
+		ioWrite(w, `{
+			"user": {"id": 7, "email": "`+email+`", "email_verified": true},
+			"token": {"name": "ci", "permissions": 255, "sites": [4, 9], "token": "`+secret+`"}
+		}`)
+	}))
+	defer srv.Close()
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=" + secret}, "--json", "--url", srv.URL, "whoami")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if strings.Contains(out+errOut, email) || strings.Contains(out+errOut, secret) || strings.Contains(out, "email") {
+		t.Fatalf("leaked user or token secret\nout %s\nerr %s", out, errOut)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(out)
+	}
+	if len(doc) != 3 || doc["name"] != "ci" {
+		t.Fatalf("doc %+v", doc)
+	}
+	sites, _ := doc["sites"].([]any)
+	if len(sites) != 2 || sites[0] != float64(4) || sites[1] != float64(9) {
+		t.Fatalf("sites %+v", doc["sites"])
+	}
+	perms, _ := doc["permissions"].([]any)
+	want := []any{"count", "export", "site-read", "site-create", "site-update", "stats", float64(1), float64(128)}
+	if len(perms) != len(want) {
+		t.Fatalf("permissions %+v", perms)
+	}
+	for i := range want {
+		if perms[i] != want[i] {
+			t.Fatalf("permissions %+v", perms)
+		}
+	}
+
+	code, out, errOut = run(t, []string{"GOATCOUNTER_TOKEN=" + secret}, "--url", srv.URL, "whoami")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if strings.Contains(out+errOut, email) || strings.Contains(out+errOut, secret) {
+		t.Fatalf("text leaked\nout %s\nerr %s", out, errOut)
+	}
+	gotLines := strings.Split(strings.TrimSpace(out), "\n")
+	wantLines := []string{"name: ci", "sites: 4, 9", "count", "export", "site-read", "site-create", "site-update", "stats", "1", "128"}
+	if strings.Join(gotLines, "\n") != strings.Join(wantLines, "\n") {
+		t.Fatalf("text %q", out)
+	}
+}
+
+func TestWhoamiAuthAndOrigin(t *testing.T) {
+	code, _, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "whoami")
+	if code != exitUsage || !strings.Contains(errOut, "--url") {
+		t.Fatalf("missing url code=%d err=%s", code, errOut)
+	}
+	code, _, errOut = run(t, nil, "--url", "http://127.0.0.1:1", "whoami")
+	if code != exitAuth {
+		t.Fatalf("missing token code=%d err=%s", code, errOut)
+	}
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+			ioWrite(w, `{"error":"nope"}`)
+		}))
+		code, _, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "whoami")
+		srv.Close()
+		if code != exitAuth {
+			t.Fatalf("status %d code=%d err=%s", status, code, errOut)
+		}
+	}
+	code, _, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", "http://127.0.0.1:1", "whoami", "blog")
+	if code != exitUsage {
+		t.Fatalf("arg code=%d err=%s", code, errOut)
+	}
+	code, out, errOut := run(t, nil, "--help")
+	if code != 0 || !strings.Contains(out, "whoami") {
+		t.Fatalf("help code=%d out=%s err=%s", code, out, errOut)
+	}
+
+	home := t.TempDir()
+	path, err := config.Path(runtime.GOOS, func(k string) string {
+		if k == "HOME" || k == "APPDATA" {
+			return home
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var saw bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		saw = true
+		ioWrite(w, `{"token":{"name":"file","permissions":2,"sites":[]}}`)
+	}))
+	defer srv.Close()
+	if err := os.WriteFile(path, []byte("token=from-file\nurl="+srv.URL+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut = run(t, []string{"HOME=" + home, "APPDATA=" + home, "GOATCOUNTER_TOKEN=from-env"}, "--json", "whoami")
+	if code != 0 || !saw {
+		t.Fatalf("config url code=%d out=%s err=%s", code, out, errOut)
+	}
+	if !strings.Contains(out, `"name": "file"`) || !strings.Contains(out, `"permissions": [`) || !strings.Contains(out, "count") {
+		t.Fatalf("out %s", out)
+	}
+	if strings.Contains(out, "null") {
+		t.Fatalf("null sites %s", out)
+	}
+}
+
 func TestConfigURLUsedForSites(t *testing.T) {
 	home := t.TempDir()
 	path, err := config.Path(runtime.GOOS, func(k string) string {
@@ -448,6 +1496,33 @@ func TestConfigURLUsedForSites(t *testing.T) {
 	if !strings.Contains(out, "no sites") {
 		t.Fatalf("out %q", out)
 	}
+}
+
+func homeEnv(home string) []string {
+	return []string{"HOME=" + home, "APPDATA=" + home}
+}
+
+func writeConfig(t *testing.T, home, body string, mode os.FileMode) string {
+	t.Helper()
+	path, err := config.Path(runtime.GOOS, func(k string) string {
+		if k == "HOME" || k == "APPDATA" {
+			return home
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 func run(t *testing.T, environ []string, args ...string) (int, string, string) {

@@ -15,7 +15,7 @@ GoatCounter's API is the unversioned `/api/v0` described at [goatcounter.com/hel
 
 ### Commands
 
-Global flags are `--json`, `--url`, `--help`, and `--version`. Flags may appear before or after the command. A usage error, `--help`, and `--version` return before the config file is read. `--version` prints the `Version` variable, which is `dev` unless GoReleaser sets `-X` from the tag. Once parsing succeeds, every command, including `snippet`, calls `config.Load`.
+Global flags are `--json`, `--url`, `--help`, and `--version`. Flags may appear before or after the command. A usage error, `--help`, and `--version` return before the config file is read. `--version` prints the GoReleaser `-X` value when `Version` is not `dev`. When `Version` is still `dev`, it prints `Main.Version` from `runtime/debug.ReadBuildInfo`, which is the module version after `go install` of a tag and `(devel)` after a local `go build`. `snippet` with `--url` does not call `config.Load`. Without `--url`, `snippet` uses `url=` from a mode-`0600` file, and a missing file, an unset `HOME` or `APPDATA`, or a group-readable file falls through to `https://<code>.goatcounter.com`. Every other command calls `config.Load` once parsing succeeds.
 
 | Command | Behavior |
 | --- | --- |
@@ -41,7 +41,7 @@ The config file is `~/.config/goatcounter/config`, or `%APPDATA%\goatcounter\con
 
 `sites` and `site create` have no code of their own. They fail with a usage error until `--url` or `url=` names an existing site or a self-hosted origin. GoatCounter serves the API from a site, not from `https://goatcounter.com`.
 
-On Unix, a config file whose mode is readable by group or other is refused (exit 3) and the error tells the user to `chmod 0600`. That check runs for every command that loads config, including offline `snippet`. Windows does not check the ACL. A missing `HOME` (or `APPDATA` on Windows) fails while resolving the path and exits 1.
+On Unix, a config file whose mode is readable by group or other is refused (exit 3) and the error tells the user to `chmod 0600`. That check runs for every command that loads config. `snippet` skips that file and uses the hosted default. Windows does not check the ACL. A missing `HOME` (or `APPDATA` on Windows) fails while resolving the path and exits 1. `snippet` uses the hosted default instead.
 
 Exit codes are 0 success, 1 API or network failure, 2 bad command line, 3 missing token, loose Unix config mode, or HTTP 401 or 403. `--json` errors are one object on stderr, `error` and `exit_code`. The token is replaced with `[redacted]` in error text when it is at least 8 characters. The user agent is `gcli/<version>`. URLs with a username or password are rejected. A trailing `/api/v0` or `/api` on `--url` is stripped; any other path is a usage error.
 
@@ -53,7 +53,7 @@ Tests use `net/http/httptest`. They do not call goatcounter.com. CI runs `go vet
 
 `install.sh` supports macOS and Linux, `amd64` and `arm64`. It does not use sudo. It installs to `~/.local/bin` unless `GCLI_INSTALL_DIR` is set, and it checks the archive against `checksums.txt`. `GCLI_VERSION` pins a tag. GoReleaser (`.goreleaser.yaml`) builds those same OS/arch pairs plus Windows, wraps macOS and Linux as `.tar.gz` and Windows as `.zip`, and writes `checksums.txt`. The release workflow runs on a `v*` tag and passes `GITHUB_TOKEN` only.
 
-There is no `v*` tag on `origin`, so there is no GitHub release archive for `install.sh` to download. `go install github.com/WillCraig/goatcounter-cli/cmd/gcli@latest` builds from the module source and does not apply the GoReleaser `-X` flag, so `--version` prints `dev`. A local `go build` does the same.
+There is no `v*` tag on `origin`, so there is no GitHub release archive for `install.sh` to download. `go install github.com/WillCraig/goatcounter-cli/cmd/gcli@latest` builds from the module source and does not apply the GoReleaser `-X` flag. `--version` then prints the module version from build info. A local `go build` prints `(devel)` when that is what build info reports.
 
 GoReleaser is configured to publish a Homebrew formula and a Scoop manifest to `WillCraig/homebrew-tap`. That repository does not exist. The workflow's `GITHUB_TOKEN` is the token the README already describes as able to publish a release of this repo only.
 
@@ -148,12 +148,6 @@ Export is the one command that writes a file and then cannot get back to it. The
 `gcli whoami` uses the same origin rules as `sites` (it needs `--url` or `url=`). Text prints the token name, the site ids on the token, and one permission name per line. JSON is `{"name":"...","sites":[...],"permissions":[...]}`. Decode `token.permissions` as that integer bitfield, in this order: `count`, `export`, `site-read`, `site-create`, `site-update`, `stats`. Those strings are the ones GoatCounter's `FormatPermissions` uses. Append any unknown set bit as its integer. Leave out `user`, including `email`, and leave out the raw response. 401 and 403 stay exit 3.
 
 After the command exists, add a `whoami` step to `skill/SKILL.md` ahead of `site create`, and teach the weekly summary to quote `by_day` and `breakdowns` when those keys are present.
-
-### 7. Make snippet and `--version` match the install paths
-
-- When `Version` is still `dev`, fill it from `runtime/debug.ReadBuildInfo` (`Main.Version`) so `go install` of a tagged module prints that version. A local `go build` may still report `(devel)`. The GoReleaser `-X` value stays the one `--version` prints for a release binary.
-- `snippet` with `--url` does not need the config file. Skip `config.Load`. Without `--url`, a missing file or an unset `HOME` falls through to `https://<code>.goatcounter.com`. A group-readable file is not trusted for `url=` either (a loose file could point the snippet at another origin); skip it and use the hosted default. A mode-`0600` file still supplies `url=`.
-- The help text says `site create` makes `<code>.goatcounter.com`. The command PUTs to whatever origin was configured, which is also how a self-hosted instance creates a site. Describe both.
 
 ### 8. Publish the release the README already describes
 

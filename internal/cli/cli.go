@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -20,13 +22,36 @@ import (
 	"github.com/WillCraig/goatcounter-cli/internal/config"
 )
 
-// Version is the release version, overridden by GoReleaser with -X.
+// Version is the release version. GoReleaser overrides it with -X.
+// When it is still "dev", versionString uses the module version from
+// runtime/debug.ReadBuildInfo so go install of a tagged module prints that
+// version. A local go build reports whatever Main.Version build info has,
+// usually "(devel)".
 var Version = "dev"
+
+func versionString() string {
+	return versionFrom(Version, debug.ReadBuildInfo)
+}
+
+func versionFrom(linked string, read func() (*debug.BuildInfo, bool)) string {
+	if linked != "dev" {
+		return linked
+	}
+	info, ok := read()
+	if !ok || info == nil || info.Main.Version == "" {
+		return "dev"
+	}
+	return info.Main.Version
+}
 
 // Export polling defaults. Tests shorten them.
 var (
-	exportPollInterval = api.PollInterval
-	exportPollTimeout  = api.PollTimeout
+	exportPollInterval    = api.PollInterval
+	exportPollTimeout     = api.PollTimeout
+	exportDownloadTimeout = 5 * time.Minute
+	// requestTimeout is the HTTP client timeout for every API call except the
+	// export download, which uses exportDownloadTimeout.
+	requestTimeout = 2 * time.Minute
 )
 
 const (
@@ -58,7 +83,26 @@ func Run(args []string, environ []string, stdout, stderr io.Writer) int {
 		return exitOK
 	}
 	if opts.Version {
-		fmt.Fprintln(stdout, Version)
+		fmt.Fprintln(stdout, versionString())
+		return exitOK
+	}
+
+	// snippet with --url does not read the config file. Without --url, a
+	// missing file, an unset HOME or APPDATA, or a group-readable file falls
+	// through to the hosted default. A mode-0600 file still supplies url=.
+	if opts.Command == "snippet" {
+		var token string
+		if opts.URL == "" {
+			cfg, err := config.LoadSnippet(getenv)
+			if err != nil {
+				return fail(opts.JSON, "", err, stderr)
+			}
+			opts.ConfigURL = cfg.URL
+			token = cfg.Token
+		}
+		if err := cmdSnippet(opts, stdout); err != nil {
+			return fail(opts.JSON, token, err, stderr)
+		}
 		return exitOK
 	}
 
@@ -69,20 +113,20 @@ func Run(args []string, environ []string, stdout, stderr io.Writer) int {
 	opts.ConfigURL = cfg.URL
 
 	switch opts.Command {
-	case "snippet":
-		err = cmdSnippet(opts, stdout)
-	case "sites", "site", "stats", "export":
+	case "sites", "site", "stats", "export", "whoami":
 		if cfg.Token == "" {
 			err = authErrf("no API token; set GOATCOUNTER_TOKEN or token= in %s (mode 0600)", cfg.Path)
 			break
 		}
 		client := &api.Client{
 			HTTP:      defaultHTTP(),
-			UserAgent: "gcli/" + Version,
+			UserAgent: "gcli/" + versionString(),
 		}
 		switch opts.Command {
 		case "sites":
 			err = cmdSites(client, opts, cfg.Token, stdout)
+		case "whoami":
+			err = cmdWhoami(client, opts, cfg.Token, stdout)
 		case "site":
 			err = cmdSiteCreate(client, opts, cfg.Token, stdout)
 		case "stats":
@@ -100,23 +144,27 @@ func Run(args []string, environ []string, stdout, stderr io.Writer) int {
 }
 
 type options struct {
-	JSON       bool
-	Help       bool
-	Version    bool
-	URL        string
-	ConfigURL  string
-	LinkDomain string
-	From       string
-	To         string
-	Top        int
-	TopSet     bool
-	Out        string
-	All        bool
-	Path       string
-	With       string
-	WithPages  []string
-	Command    string
-	Args       []string
+	JSON              bool
+	Help              bool
+	Version           bool
+	URL               string
+	ConfigURL         string
+	LinkDomain        string
+	From              string
+	To                string
+	Top               int
+	TopSet            bool
+	All               bool
+	Out               string
+	Path              string
+	With              string
+	WithPages         []string
+	ExportID          int64
+	ExportIDSet       bool
+	StartFromHitID    int64
+	StartFromHitIDSet bool
+	Command           string
+	Args              []string
 }
 
 func parseArgs(args []string) (options, error) {
@@ -170,6 +218,22 @@ func parseArgs(args []string) (options, error) {
 			opts.Out, err = take()
 		case "all":
 			opts.All, err = parseBoolFlag(name, value, hasValue)
+		case "id":
+			var raw string
+			raw, err = take()
+			if err != nil {
+				return opts, err
+			}
+			opts.ExportID, err = parsePositiveID("id", raw)
+			opts.ExportIDSet = err == nil
+		case "start-from-hit-id":
+			var raw string
+			raw, err = take()
+			if err != nil {
+				return opts, err
+			}
+			opts.StartFromHitID, err = parsePositiveID("start-from-hit-id", raw)
+			opts.StartFromHitIDSet = err == nil
 		case "path":
 			opts.Path, err = take()
 			if err == nil && opts.Path == "" {
@@ -213,6 +277,14 @@ func parseArgs(args []string) (options, error) {
 	return opts, nil
 }
 
+func parsePositiveID(flag, raw string) (int64, error) {
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < 1 {
+		return 0, usageErrf("--%s must be a positive integer", flag)
+	}
+	return n, nil
+}
+
 func parseBoolFlag(name, value string, hasValue bool) (bool, error) {
 	if !hasValue {
 		return true, nil
@@ -233,8 +305,15 @@ func validateCommand(opts options) error {
 		if len(opts.Args) != 0 {
 			return usageErrf("sites takes no arguments")
 		}
-		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.All || opts.Path != "" || opts.With != "" {
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
 			return usageErrf("sites accepts only --json and --url")
+		}
+	case "whoami":
+		if len(opts.Args) != 0 {
+			return usageErrf("whoami takes no arguments")
+		}
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Out != "" || opts.Path != "" || opts.With != "" {
+			return usageErrf("whoami accepts only --json and --url")
 		}
 	case "site":
 		if len(opts.Args) < 1 || opts.Args[0] != "create" {
@@ -251,7 +330,7 @@ func validateCommand(opts options) error {
 				return err
 			}
 		}
-		if opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.All || opts.Path != "" || opts.With != "" {
+		if opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
 			return usageErrf("site create accepts --json, --url, and --link-domain")
 		}
 	case "snippet":
@@ -261,12 +340,12 @@ func validateCommand(opts options) error {
 		if err := checkCode(opts.Args[0]); err != nil {
 			return err
 		}
-		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.All || opts.Path != "" || opts.With != "" {
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
 			return usageErrf("snippet accepts only --json and --url")
 		}
 	case "stats":
 		if len(opts.Args) != 1 {
-			return usageErrf("usage: gcli stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N]")
+			return usageErrf("usage: gcli stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N] [--all] [--path PATH] [--with LIST]")
 		}
 		if err := checkCode(opts.Args[0]); err != nil {
 			return err
@@ -283,18 +362,21 @@ func validateCommand(opts options) error {
 		if _, err := day(opts.To, true); err != nil {
 			return err
 		}
-		if opts.LinkDomain != "" || opts.Out != "" {
+		if opts.LinkDomain != "" || opts.Out != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
 			return usageErrf("stats accepts --json, --url, --from, --to, --top, --all, --path, and --with")
 		}
 	case "export":
 		if len(opts.Args) != 1 {
-			return usageErrf("usage: gcli export <code> [--out FILE]")
+			return usageErrf("usage: gcli export <code> [--out FILE] [--id N] [--start-from-hit-id N]")
 		}
 		if err := checkCode(opts.Args[0]); err != nil {
 			return err
 		}
+		if opts.ExportIDSet && opts.StartFromHitIDSet {
+			return usageErrf("--id and --start-from-hit-id cannot be used together")
+		}
 		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Path != "" || opts.With != "" {
-			return usageErrf("export accepts --json, --url, and --out")
+			return usageErrf("export accepts --json, --url, --out, --id, and --start-from-hit-id")
 		}
 	default:
 		return usageErrf("unknown command %q", opts.Command)
@@ -396,6 +478,76 @@ func cmdSites(client *api.Client, opts options, token string, stdout io.Writer) 
 	return nil
 }
 
+func cmdWhoami(client *api.Client, opts options, token string, stdout io.Writer) error {
+	base, err := resolveBase("", opts)
+	if err != nil {
+		return err
+	}
+	info, err := client.Me(context.Background(), base, token)
+	if err != nil {
+		return err
+	}
+	perms := permissionList(info.Permissions)
+	if opts.JSON {
+		return writeJSON(stdout, map[string]any{
+			"name":        info.Name,
+			"sites":       info.Sites,
+			"permissions": perms,
+		})
+	}
+	fmt.Fprintf(stdout, "name: %s\n", info.Name)
+	if len(info.Sites) == 0 {
+		fmt.Fprintln(stdout, "sites:")
+	} else {
+		fmt.Fprintf(stdout, "sites: %s\n", formatSiteIDs(info.Sites))
+	}
+	for _, p := range perms {
+		fmt.Fprintln(stdout, p)
+	}
+	return nil
+}
+
+// permissionList decodes GoatCounter's permission bitfield.
+// Named bits stay in FormatPermissions order. Any other set bit is appended
+// as its integer value, lowest bit first.
+func permissionList(bits uint64) []any {
+	known := [...]struct {
+		bit  uint64
+		name string
+	}{
+		{1 << 1, "count"},
+		{1 << 2, "export"},
+		{1 << 3, "site-read"},
+		{1 << 4, "site-create"},
+		{1 << 5, "site-update"},
+		{1 << 6, "stats"},
+	}
+	out := make([]any, 0)
+	var mask uint64
+	for _, k := range known {
+		mask |= k.bit
+		if bits&k.bit != 0 {
+			out = append(out, k.name)
+		}
+	}
+	unknown := bits &^ mask
+	for i := 0; i < 64; i++ {
+		bit := uint64(1) << i
+		if unknown&bit != 0 {
+			out = append(out, bit)
+		}
+	}
+	return out
+}
+
+func formatSiteIDs(ids []int64) string {
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = strconv.FormatInt(id, 10)
+	}
+	return strings.Join(parts, ", ")
+}
+
 func cmdSiteCreate(client *api.Client, opts options, token string, stdout io.Writer) error {
 	code := opts.Args[1]
 	base, err := resolveBase("", opts)
@@ -476,10 +628,7 @@ func cmdStats(client *api.Client, opts options, token string, stdout io.Writer) 
 			breakdowns[page] = got
 		}
 	}
-	pages := hits.Hits
-	if pages == nil {
-		pages = []api.Hit{}
-	}
+	pages := pagesFrom(hits.Hits)
 	referrers := refs.Stats
 	if referrers == nil {
 		referrers = []api.Ref{}
@@ -492,6 +641,7 @@ func cmdStats(client *api.Client, opts options, token string, stdout io.Writer) 
 		Total:         total.Total,
 		TotalEvents:   total.TotalEvents,
 		TotalUTC:      total.TotalUTC,
+		ByDay:         daysOrEmpty(total.Stats),
 		Pages:         pages,
 		MorePages:     hits.More,
 		Referrers:     referrers,
@@ -501,15 +651,50 @@ func cmdStats(client *api.Client, opts options, token string, stdout io.Writer) 
 	if opts.JSON {
 		return writeJSON(stdout, out)
 	}
-	fmt.Fprintf(stdout, "%s  %s\n", code, base)
-	if opts.From != "" || opts.To != "" {
-		fmt.Fprintf(stdout, "%s .. %s\n", blank(opts.From), blank(opts.To))
+	writeStatsText(stdout, out, opts.WithPages, opts.All)
+	return nil
+}
+
+func daysOrEmpty(days []api.DayStat) []api.DayStat {
+	if days == nil {
+		return []api.DayStat{}
 	}
-	fmt.Fprintf(stdout, "visitors: %d\nevents: %d\n\npages\n", out.Total, out.TotalEvents)
-	if len(pages) == 0 {
-		fmt.Fprintln(stdout, "  (none)")
+	return days
+}
+
+func pagesFrom(hits []api.Hit) []statsPage {
+	if len(hits) == 0 {
+		return []statsPage{}
 	}
-	for _, p := range pages {
+	pages := make([]statsPage, len(hits))
+	for i, h := range hits {
+		pages[i] = statsPage{
+			Count:  h.Count,
+			PathID: h.PathID,
+			Path:   h.Path,
+			Event:  h.Event,
+			Title:  h.Title,
+			Max:    h.Max,
+			ByDay:  daysOrEmpty(h.Stats),
+		}
+	}
+	return pages
+}
+
+func writeStatsText(w io.Writer, out statsOut, withPages []string, all bool) {
+	fmt.Fprintf(w, "%s  %s\n", out.Code, out.URL)
+	if out.From != "" || out.To != "" {
+		fmt.Fprintf(w, "%s .. %s\n", blank(out.From), blank(out.To))
+	}
+	fmt.Fprintf(w, "visitors: %d\nevents: %d\nutc visitors: %d\n", out.Total, out.TotalEvents, out.TotalUTC)
+	for _, d := range out.ByDay {
+		fmt.Fprintf(w, "%s  %d\n", d.Day, d.Daily)
+	}
+	fmt.Fprintf(w, "\npages\n")
+	if len(out.Pages) == 0 {
+		fmt.Fprintln(w, "  (none)")
+	}
+	for _, p := range out.Pages {
 		label := p.Path
 		if p.Title != "" {
 			label += "  " + p.Title
@@ -517,39 +702,53 @@ func cmdStats(client *api.Client, opts options, token string, stdout io.Writer) 
 		if p.Event {
 			label += "  (event)"
 		}
-		fmt.Fprintf(stdout, "  %7d  %s\n", p.Count, label)
+		fmt.Fprintf(w, "  %7d  %s\n", p.Count, label)
 	}
-	if hits.More && !opts.All {
-		fmt.Fprintln(stdout, "  more pages exist; raise --top")
+	if out.MorePages && !all {
+		fmt.Fprintln(w, "  more pages exist; raise --top")
 	}
-	fmt.Fprintln(stdout, "\nreferrers")
-	if len(referrers) == 0 {
-		fmt.Fprintln(stdout, "  (none)")
+	fmt.Fprintln(w, "\nreferrers")
+	if len(out.Referrers) == 0 {
+		fmt.Fprintln(w, "  (none)")
 	}
-	for _, r := range referrers {
-		fmt.Fprintf(stdout, "  %7d  %s\n", r.Count, r.Name)
+	for _, r := range out.Referrers {
+		fmt.Fprintf(w, "  %7d  %s%s\n", r.Count, r.Name, schemeSuffix(r.RefScheme))
 	}
-	if refs.More && !opts.All {
-		fmt.Fprintln(stdout, "  more referrers exist; raise --top")
+	if out.MoreReferrers && !all {
+		fmt.Fprintln(w, "  more referrers exist; raise --top")
 	}
-	for _, page := range opts.WithPages {
-		b := breakdowns[page]
-		fmt.Fprintf(stdout, "\n%s\n", page)
+	for _, page := range withPages {
+		b := out.Breakdowns[page]
+		fmt.Fprintf(w, "\n%s\n", page)
 		if len(b.Rows) == 0 {
-			fmt.Fprintln(stdout, "  (none)")
+			fmt.Fprintln(w, "  (none)")
 		}
 		for _, row := range b.Rows {
 			name := row.Name
 			if name == "" {
 				name = row.ID
 			}
-			fmt.Fprintf(stdout, "  %7d  %s\n", row.Count, name)
+			fmt.Fprintf(w, "  %7d  %s%s\n", row.Count, name, percentSuffix(row.Count, out.TotalUTC))
 		}
-		if b.More && !opts.All {
-			fmt.Fprintf(stdout, "  more %s exist; raise --top\n", page)
+		if b.More && !all {
+			fmt.Fprintf(w, "  more %s exist; raise --top\n", page)
 		}
 	}
-	return nil
+}
+
+func schemeSuffix(scheme string) string {
+	if scheme == "" {
+		return ""
+	}
+	return "  " + scheme
+}
+
+func percentSuffix(count, totalUTC int) string {
+	if totalUTC == 0 {
+		return ""
+	}
+	pct := (count*100 + totalUTC/2) / totalUTC
+	return fmt.Sprintf("  %d%%", pct)
 }
 
 func cmdExport(client *api.Client, opts options, token string, stdout, stderr io.Writer) error {
@@ -558,46 +757,65 @@ func cmdExport(client *api.Client, opts options, token string, stdout, stderr io
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), exportPollTimeout+2*time.Minute)
-	defer cancel()
-	exp, err := client.StartExport(ctx, base, token)
+	deadline := time.Now().Add(exportPollTimeout)
+	pollCtx, pollCancel := context.WithTimeout(context.Background(), exportPollTimeout+requestTimeout)
+	defer pollCancel()
+
+	var exp api.Export
+	if opts.ExportIDSet {
+		exp, err = client.GetExport(pollCtx, base, token, opts.ExportID)
+	} else {
+		exp, err = client.StartExport(pollCtx, base, token, opts.StartFromHitID)
+	}
 	if err != nil {
 		return err
 	}
 	if exp.ID == 0 {
-		return fmt.Errorf("export response did not include an id")
+		if !opts.ExportIDSet {
+			return fmt.Errorf("export response did not include an id")
+		}
+		exp.ID = opts.ExportID
 	}
-	if !opts.JSON {
+	if !opts.ExportIDSet && !opts.JSON {
 		fmt.Fprintf(stderr, "export %d started\n", exp.ID)
 	}
-	deadline := time.Now().Add(exportPollTimeout)
-	var pendingNoted bool
+	noted := false
+	noteWait := func() {
+		if opts.JSON || noted {
+			return
+		}
+		fmt.Fprintf(stderr, "waiting for export %d\n", exp.ID)
+		noted = true
+	}
 	for !exp.Finished() {
 		if msg := exp.Failed(); msg != "" {
 			return fmt.Errorf("export %d: %s", exp.ID, msg)
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("export %d still running after %s", exp.ID, exportPollTimeout)
+			return exportStillRunning(exp.ID, code)
 		}
-		if !opts.JSON && !pendingNoted {
-			fmt.Fprintf(stderr, "waiting for export %d\n", exp.ID)
-			pendingNoted = true
-		}
-		if err := sleep(ctx, exportPollInterval); err != nil {
+		noteWait()
+		if err := sleep(pollCtx, exportPollInterval); err != nil {
 			return err
 		}
-		exp, err = client.GetExport(ctx, base, token, exp.ID)
+		got, err := client.GetExport(pollCtx, base, token, exp.ID)
 		if err != nil {
 			return err
 		}
+		if got.ID == 0 {
+			got.ID = exp.ID
+		}
+		exp = got
 	}
 	if msg := exp.Failed(); msg != "" {
 		return fmt.Errorf("export %d: %s", exp.ID, msg)
 	}
+
 	var csv []byte
+	var n int64
 	for {
 		var pending bool
-		csv, pending, err = client.DownloadExport(ctx, base, token, exp.ID)
+		csv, n, pending, err = fetchExport(client, opts, base, token, exp.ID, stdout)
 		if err != nil {
 			return err
 		}
@@ -605,9 +823,10 @@ func cmdExport(client *api.Client, opts options, token string, stdout, stderr io
 			break
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("export %d still running after %s", exp.ID, exportPollTimeout)
+			return exportStillRunning(exp.ID, code)
 		}
-		if err := sleep(ctx, exportPollInterval); err != nil {
+		noteWait()
+		if err := sleep(pollCtx, exportPollInterval); err != nil {
 			return err
 		}
 	}
@@ -615,32 +834,103 @@ func cmdExport(client *api.Client, opts options, token string, stdout, stderr io
 		"id":     exp.ID,
 		"code":   code,
 		"format": "csv",
-		"bytes":  len(csv),
+		"bytes":  n,
 	}
 	if exp.NumRows != nil {
 		result["num_rows"] = *exp.NumRows
 	}
+	if exp.LastHitID != nil {
+		result["last_hit_id"] = *exp.LastHitID
+	}
 	if opts.Out != "" {
-		if err := os.WriteFile(opts.Out, csv, 0o600); err != nil {
-			return err
-		}
 		result["path"] = opts.Out
 		if opts.JSON {
 			return writeJSON(stdout, result)
 		}
 		fmt.Fprintf(stdout, "%s\n", opts.Out)
-		fmt.Fprintf(stderr, "wrote %d bytes to %s\n", len(csv), opts.Out)
+		fmt.Fprintf(stderr, "wrote %d bytes to %s\n", n, opts.Out)
 		return nil
 	}
 	if opts.JSON {
 		result["csv"] = string(csv)
 		return writeJSON(stdout, result)
 	}
-	if _, err := stdout.Write(csv); err != nil {
+	fmt.Fprintf(stderr, "wrote %d bytes\n", n)
+	return nil
+}
+
+func exportStillRunning(id int64, code string) error {
+	return fmt.Errorf("export %d still running after %s; resume with: gcli export %s --id %d", id, exportPollTimeout, code, id)
+}
+
+func fetchExport(client *api.Client, opts options, base, token string, id int64, stdout io.Writer) (csv []byte, n int64, pending bool, err error) {
+	dlCtx, cancel := context.WithTimeout(context.Background(), exportDownloadTimeout)
+	defer cancel()
+	if opts.JSON && opts.Out == "" {
+		csv, pending, err = client.DownloadExport(dlCtx, base, token, id)
+		if err != nil || pending {
+			return nil, 0, pending, err
+		}
+		return csv, int64(len(csv)), false, nil
+	}
+	rc, pending, err := client.OpenExport(dlCtx, base, token, id)
+	if err != nil || pending {
+		return nil, 0, pending, err
+	}
+	defer rc.Close()
+	if opts.Out != "" {
+		n, err = writeExportFile(opts.Out, rc)
+		return nil, n, false, err
+	}
+	n, err = io.Copy(stdout, rc)
+	return nil, n, false, err
+}
+
+// writeExportFile writes r to a temporary file next to path and renames it
+// into place only after the copy finishes. The temporary file is removed
+// when the copy or the rename fails.
+func writeExportFile(path string, r io.Reader) (int64, error) {
+	f, err := os.CreateTemp(filepath.Dir(path), ".gcli-export-*")
+	if err != nil {
+		return 0, err
+	}
+	tmp := f.Name()
+	keep := false
+	defer func() {
+		if !keep {
+			f.Close()
+			os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		return 0, err
+	}
+	n, err := io.Copy(f, r)
+	if err != nil {
+		return 0, err
+	}
+	if err := f.Close(); err != nil {
+		return 0, err
+	}
+	if err := replaceFile(tmp, path); err != nil {
+		return 0, err
+	}
+	keep = true
+	return n, nil
+}
+
+func replaceFile(tmp, path string) error {
+	err := os.Rename(tmp, path)
+	if err == nil {
+		return nil
+	}
+	if _, statErr := os.Stat(path); statErr != nil {
 		return err
 	}
-	fmt.Fprintf(stderr, "wrote %d bytes\n", len(csv))
-	return nil
+	if rmErr := os.Remove(path); rmErr != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func sleep(ctx context.Context, d time.Duration) error {
@@ -675,6 +965,16 @@ func siteRowFrom(base string, s api.Site) siteRow {
 	}
 }
 
+type statsPage struct {
+	Count  int           `json:"count"`
+	PathID int64         `json:"path_id"`
+	Path   string        `json:"path"`
+	Event  bool          `json:"event"`
+	Title  string        `json:"title"`
+	Max    int           `json:"max"`
+	ByDay  []api.DayStat `json:"by_day"`
+}
+
 type breakdownRow struct {
 	ID    string `json:"id,omitempty"`
 	Name  string `json:"name"`
@@ -694,7 +994,8 @@ type statsOut struct {
 	Total         int                  `json:"total"`
 	TotalEvents   int                  `json:"total_events"`
 	TotalUTC      int                  `json:"total_utc"`
-	Pages         []api.Hit            `json:"pages"`
+	ByDay         []api.DayStat        `json:"by_day"`
+	Pages         []statsPage          `json:"pages"`
 	MorePages     bool                 `json:"more_pages"`
 	Referrers     []api.Ref            `json:"referrers"`
 	MoreReferrers bool                 `json:"more_referrers"`
@@ -842,6 +1143,7 @@ func redact(msg, token string) string {
 // valueFlags are flags that consume the next argument.
 var valueFlags = map[string]bool{
 	"url": true, "link-domain": true, "from": true, "to": true, "top": true, "out": true, "path": true, "with": true,
+	"id": true, "start-from-hit-id": true,
 }
 
 // splitFlags pulls flags out from anywhere on the command line so
@@ -873,7 +1175,7 @@ func splitFlags(args []string) (flags, positionals []string, err error) {
 
 func defaultHTTP() *http.Client {
 	return &http.Client{
-		Timeout: 2 * time.Minute,
+		Timeout: requestTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("stopped after 5 redirects")
@@ -896,32 +1198,56 @@ Commands:
       List sites on the account. Requires --url or url= in the config file,
       because the API is served by an existing site (or a self-hosted origin).
 
+  whoami
+      Show the API token's name, the site ids on that token, and its
+      permissions. Requires --url or url= in the config file, same as sites.
+      Does not print the account email.
+
   site create <code> [--link-domain URL]
-      Create a site on goatcounter.com. <code> becomes <code>.goatcounter.com.
+      Create a site by sending PUT /api/v0/sites to the configured origin.
+      On goatcounter.com, <code> becomes <code>.goatcounter.com.
+      On a self-hosted instance, the same command creates the site on the
+      origin from --url or url=.
       --link-domain is the site you are tracking, for example https://example.com.
 
   snippet <code>
       Print the count.js script tag. No token and no network call.
       On goatcounter.com the script is loaded from gc.zgo.at.
       With a self-hosted --url, the script is loaded from that origin.
+      --url does not read the config file. Without --url, a missing file,
+      an unset HOME or APPDATA, or a file readable by group or other uses
+      https://<code>.goatcounter.com. A mode-0600 file still supplies url=.
 
   stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N] [--all] [--path PATH] [--with LIST]
-      Total visitors, top pages, and top referrers.
+      Total visitors, the daily series, top pages, and top referrers.
       Dates are inclusive UTC days. Omitted dates use the API default
       (about the last 7 days). --top is 1 to 100 and defaults to 10.
-      --all repeats a call until every row is collected. It cannot be
-      combined with --top. Hits are paged with exclude_paths. Breakdowns
-      and path referrers are paged with offset. sizes is not paged.
-      --path filters to one path and loads that path's referrers.
-      The value has to match the path field stats already prints.
+      --all repeats a call until every row is collected, or 100 pages.
+      It cannot be combined with --top. Hits are paged with exclude_paths.
+      Breakdowns and path referrers are paged with offset. sizes is not paged.
+      Text prints visitors, events, utc visitors, and one day and daily
+      count per line. Hourly counts are included in JSON only.
+      --path limits the totals, pages, breakdowns, and referrers to one
+      path. The value has to match the path field this command prints.
+      Referrers are then that path's referrers, not the site-wide list.
       --with is a comma-separated list of browsers, systems, locations,
-      languages, sizes, and campaigns.
+      languages, sizes, and campaigns. toprefs is already the referrers
+      section. sizes is printed as the buckets the API returns.
 
-  export <code> [--out FILE]
+  export <code> [--out FILE] [--id N] [--start-from-hit-id N]
       Start a CSV export, wait until it is ready, and download it.
-      Without --out the CSV is written to stdout. With --out the file mode is 0600.
-      GoatCounter allows a new export about once an hour, and only stores
-      individual pageviews when that setting is enabled.
+      --id resumes export N and does not start another one.
+      --start-from-hit-id posts start_from_hit_id so the file continues
+      after that hit. It cannot be combined with --id.
+      Without --out the CSV is written to stdout. With --out the bytes are
+      written to a temporary file in the same directory and renamed into
+      place when the download finishes. The file mode is 0600.
+      If the export is still running after 5 minutes, the error includes
+      gcli export <code> --id N. A deleted file is not replaced with a new
+      export. JSON includes last_hit_id when the API sends it.
+      GoatCounter allows a new export about once an hour, keeps the file
+      for about 24 hours, and only stores individual pageviews when that
+      setting is enabled.
 
 Global flags:
   --json    Print one JSON document on stdout. Errors are JSON on stderr.
@@ -935,12 +1261,14 @@ The API token is GOATCOUNTER_TOKEN, or token= in the config file:
   ~/.config/goatcounter/config
   %APPDATA%\goatcounter\config
 The file must be mode 0600 on Unix. Optional url= in that file is used when
---url is not set. Do not put the token in arguments, URLs, or the command line.
+--url is not set. snippet does not fail on a missing file, an unset HOME or
+APPDATA, or a loose mode: it uses https://<code>.goatcounter.com, and --url
+skips the file. Do not put the token in arguments, URLs, or the command line.
 
 Host selection:
   --url, then url= in the config file, then https://<code>.goatcounter.com.
   On goatcounter.com with more than one site, leave url unset and pass --url
-  only for "sites" and "site create". A config url is for a self-hosted origin
+  only for "sites", "site create", and "whoami". A config url is for a self-hosted origin
   or a single site you always call.
 
 Exit codes:

@@ -46,6 +46,8 @@ Pin a version with `GCLI_VERSION=v0.1.0`.
 go install github.com/WillCraig/goatcounter-cli/cmd/gcli@latest
 ```
 
+`gcli --version` prints the module version from that install. A local `go build` may print `(devel)`. A release binary prints the tag GoReleaser linked in.
+
 ## Configure
 
 Create an API key in GoatCounter (`username menu → API`). The token is read from the environment or from a config file. It is not accepted as a flag.
@@ -80,7 +82,9 @@ Host selection:
 2. `url=` in the config file
 3. `https://<code>.goatcounter.com` for commands that take a site code
 
-`sites` and `site create` have no code of their own. Point them at an existing site (`--url https://yoursite.goatcounter.com`) or at the self-hosted origin. The API is served by a site, not by `https://goatcounter.com`.
+`sites`, `whoami`, and `site create` have no code of their own. Point them at an existing site (`--url https://yoursite.goatcounter.com`) or at the self-hosted origin. The API is served by a site, not by `https://goatcounter.com`.
+
+`whoami` calls `GET /api/v0/me` and prints the token name, the site ids on that token, and its permissions (`count`, `export`, `site-read`, `site-create`, `site-update`, `stats`, then any other set bit as an integer). The account email and the rest of the user object are left out. 401 and 403 exit 3.
 
 ## Usage
 
@@ -90,6 +94,7 @@ gcli [--json] [--url URL] <command>
 
 ```text
 gcli --url https://yoursite.goatcounter.com sites
+gcli --url https://yoursite.goatcounter.com whoami
 gcli --url https://yoursite.goatcounter.com site create myblog --link-domain https://example.com
 gcli snippet myblog
 gcli stats myblog --from 2026-11-01 --to 2026-11-07 --top 10
@@ -98,11 +103,13 @@ gcli export myblog --out hits.csv
 
 `--json` prints one JSON document on stdout. Errors are a JSON object on stderr (`error`, `exit_code`).
 
-`snippet` does not call the network and does not need a token. On goatcounter.com the script loads `count.js` from `gc.zgo.at`. With a self-hosted `--url`, it loads `count.js` from that origin.
+`snippet` does not call the network and does not need a token. On goatcounter.com the script loads `count.js` from `gc.zgo.at`. With a self-hosted `--url`, it loads `count.js` from that origin. `--url` skips the config file. Without `--url`, a missing file, an unset home directory, or a config file readable by group or other falls back to `https://<code>.goatcounter.com`. A mode `0600` file still supplies `url=`.
 
-`stats` prints GoatCounter's visitor total (GoatCounter counts visitors, not every raw page load), the top pages from `/api/v0/stats/hits`, and the top referrers from `/api/v0/stats/toprefs`. Dates are inclusive UTC days (`YYYY-MM-DD`). Omitted dates use the API default of about the last 7 days. `--top` is 1 to 100 and defaults to 10. `--all` collects every row, paging hits with `exclude_paths` and paging breakdowns and path referrers with `offset`. It cannot be combined with `--top`. `sizes` is not paged. A list that is still incomplete after 100 pages keeps `more` true. HTTP 429 retries that call using `X-Rate-Limit-Reset`. `--path` filters totals, hits, and `--with` pages to one path (the value has to match the `path` field stats already prints) and loads that path's referrers. `--with` adds breakdown pages: browsers, systems, locations, languages, sizes, campaigns.
+`stats` prints GoatCounter's visitor total (GoatCounter counts visitors, not every raw page load), `utc visitors` (`total_utc`), one line per day from the API series (`day`, then that day's `daily` count, unchanged), the top pages from `/api/v0/stats/hits`, and the top referrers from `/api/v0/stats/toprefs`. Text referrers include `ref_scheme` when the API sends it. JSON adds `by_day` on the document and `by_day` plus `max` on each page, using the API's day field names. Hourly counts stay in JSON. Dates are inclusive UTC days (`YYYY-MM-DD`). Omitted dates use the API default of about the last 7 days. `--top` is 1 to 100 and defaults to 10. `--all` collects every row instead: hits page with `exclude_paths` at `limit=100`, and breakdowns and path referrers page with `offset`. It cannot be combined with `--top`. `sizes` is not paged. A list that is still incomplete after 100 pages keeps `more` true, and text omits the raise `--top` hint. The total, hits, and referrer calls still run first, and nothing is written until every stats call succeeds. `--path` limits totals, pages, and any `--with` breakdown to one path string, which has to match the `path` field already printed. Referrers then come from that path instead of the site-wide list. A path with no visitors exits 0 and does not invent a path id. `--with` adds serial calls for a comma-separated subset of `browsers`, `systems`, `locations`, `languages`, `sizes`, and `campaigns`. `toprefs` is rejected because referrers are already fetched. `sizes` is printed as the buckets the API returns. JSON puts those pages under `breakdowns`. A 429 waits for `X-Rate-Limit-Reset` seconds (one second when the header is missing) and retries that call twice. A reset above 30 seconds fails.
 
-`export` starts a CSV export, waits until `finished_at` is set, and downloads it. GoatCounter gzips the file; `gcli` decompresses it. Without `--out` the CSV is written to stdout and status lines go to stderr. With `--out` the file is mode `0600`. A new export can be started about once an hour. Individual pageviews are included only when that site setting is enabled.
+`export` starts a CSV export, waits until `finished_at` is set, and downloads it. `export <code> --id N` resumes that export and does not start another. `export <code> --start-from-hit-id N` posts `start_from_hit_id` so the next file continues after that hit; it cannot be combined with `--id`. JSON includes `last_hit_id` when the API sends it. A timeout names the export id and the command `gcli export <code> --id N`. If the file has been deleted, the command exits 1 and does not start a replacement.
+
+GoatCounter gzips the file; `gcli` decompresses it. Without `--out` the CSV is written to stdout and status lines go to stderr. With `--out` the CSV is written to a temporary file in the same directory and renamed into place when the download finishes; the file mode is `0600`. `--json` without `--out` embeds the CSV and keeps the 32 MiB cap. A streamed download does not use that cap, and the download request has its own 5 minute timeout. A new export can be started about once an hour. GoatCounter keeps the file for about 24 hours. Individual pageviews are included only when that site setting is enabled.
 
 ### Exit codes
 
