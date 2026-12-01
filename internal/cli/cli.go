@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -21,8 +22,27 @@ import (
 	"github.com/WillCraig/goatcounter-cli/internal/config"
 )
 
-// Version is the release version, overridden by GoReleaser with -X.
+// Version is the release version. GoReleaser overrides it with -X.
+// When it is still "dev", versionString uses the module version from
+// runtime/debug.ReadBuildInfo so go install of a tagged module prints that
+// version. A local go build reports whatever Main.Version build info has,
+// usually "(devel)".
 var Version = "dev"
+
+func versionString() string {
+	return versionFrom(Version, debug.ReadBuildInfo)
+}
+
+func versionFrom(linked string, read func() (*debug.BuildInfo, bool)) string {
+	if linked != "dev" {
+		return linked
+	}
+	info, ok := read()
+	if !ok || info == nil || info.Main.Version == "" {
+		return "dev"
+	}
+	return info.Main.Version
+}
 
 // Export polling defaults. Tests shorten them.
 var (
@@ -63,7 +83,26 @@ func Run(args []string, environ []string, stdout, stderr io.Writer) int {
 		return exitOK
 	}
 	if opts.Version {
-		fmt.Fprintln(stdout, Version)
+		fmt.Fprintln(stdout, versionString())
+		return exitOK
+	}
+
+	// snippet with --url does not read the config file. Without --url, a
+	// missing file, an unset HOME or APPDATA, or a group-readable file falls
+	// through to the hosted default. A mode-0600 file still supplies url=.
+	if opts.Command == "snippet" {
+		var token string
+		if opts.URL == "" {
+			cfg, err := config.LoadSnippet(getenv)
+			if err != nil {
+				return fail(opts.JSON, "", err, stderr)
+			}
+			opts.ConfigURL = cfg.URL
+			token = cfg.Token
+		}
+		if err := cmdSnippet(opts, stdout); err != nil {
+			return fail(opts.JSON, token, err, stderr)
+		}
 		return exitOK
 	}
 
@@ -74,8 +113,6 @@ func Run(args []string, environ []string, stdout, stderr io.Writer) int {
 	opts.ConfigURL = cfg.URL
 
 	switch opts.Command {
-	case "snippet":
-		err = cmdSnippet(opts, stdout)
 	case "sites", "site", "stats", "export", "whoami":
 		if cfg.Token == "" {
 			err = authErrf("no API token; set GOATCOUNTER_TOKEN or token= in %s (mode 0600)", cfg.Path)
@@ -83,7 +120,7 @@ func Run(args []string, environ []string, stdout, stderr io.Writer) int {
 		}
 		client := &api.Client{
 			HTTP:      defaultHTTP(),
-			UserAgent: "gcli/" + Version,
+			UserAgent: "gcli/" + versionString(),
 		}
 		switch opts.Command {
 		case "sites":
@@ -1173,13 +1210,19 @@ Commands:
       Does not print the account email.
 
   site create <code> [--link-domain URL]
-      Create a site on goatcounter.com. <code> becomes <code>.goatcounter.com.
+      Create a site by sending PUT /api/v0/sites to the configured origin.
+      On goatcounter.com, <code> becomes <code>.goatcounter.com.
+      On a self-hosted instance, the same command creates the site on the
+      origin from --url or url=.
       --link-domain is the site you are tracking, for example https://example.com.
 
   snippet <code>
       Print the count.js script tag. No token and no network call.
       On goatcounter.com the script is loaded from gc.zgo.at.
       With a self-hosted --url, the script is loaded from that origin.
+      --url does not read the config file. Without --url, a missing file,
+      an unset HOME or APPDATA, or a file readable by group or other uses
+      https://<code>.goatcounter.com. A mode-0600 file still supplies url=.
 
   stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N] [--path PATH] [--with LIST]
       Total visitors, the daily series, top pages, and top referrers.
@@ -1221,7 +1264,9 @@ The API token is GOATCOUNTER_TOKEN, or token= in the config file:
   ~/.config/goatcounter/config
   %APPDATA%\goatcounter\config
 The file must be mode 0600 on Unix. Optional url= in that file is used when
---url is not set. Do not put the token in arguments, URLs, or the command line.
+--url is not set. snippet does not fail on a missing file, an unset HOME or
+APPDATA, or a loose mode: it uses https://<code>.goatcounter.com, and --url
+skips the file. Do not put the token in arguments, URLs, or the command line.
 
 Host selection:
   --url, then url= in the config file, then https://<code>.goatcounter.com.

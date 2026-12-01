@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -23,11 +24,14 @@ func TestHelpAndUsage(t *testing.T) {
 		t.Fatalf("help code=%d out=%s err=%s", code, out, errOut)
 	}
 	code, out, errOut = run(t, nil, "help")
-	if code != 0 || !strings.Contains(out, "site create") {
+	if code != 0 || !strings.Contains(out, "site create") || !strings.Contains(out, "On a self-hosted instance") || !strings.Contains(out, "<code>.goatcounter.com") {
 		t.Fatalf("help command code=%d out=%s err=%s", code, out, errOut)
 	}
+	if !strings.Contains(out, "--url does not read the config file") {
+		t.Fatalf("snippet help missing config rule:\n%s", out)
+	}
 	code, out, _ = run(t, nil, "--version")
-	if code != 0 || strings.TrimSpace(out) != Version {
+	if code != 0 || strings.TrimSpace(out) != versionString() {
 		t.Fatalf("version code=%d out=%q", code, out)
 	}
 	code, _, errOut = run(t, nil)
@@ -71,6 +75,146 @@ func TestSnippet(t *testing.T) {
 	code, _, errOut = run(t, nil, "snippet", "Bad")
 	if code != exitUsage {
 		t.Fatalf("code=%d err=%s", code, errOut)
+	}
+}
+
+func TestVersionFrom(t *testing.T) {
+	read := func(v string, ok bool) func() (*debug.BuildInfo, bool) {
+		return func() (*debug.BuildInfo, bool) {
+			if !ok {
+				return nil, false
+			}
+			return &debug.BuildInfo{Main: debug.Module{Version: v}}, true
+		}
+	}
+	if got := versionFrom("v1.2.3", read("v9.9.9", true)); got != "v1.2.3" {
+		t.Fatalf("linker value: %s", got)
+	}
+	if got := versionFrom("dev", read("v1.2.3", true)); got != "v1.2.3" {
+		t.Fatalf("module version: %s", got)
+	}
+	if got := versionFrom("dev", read("(devel)", true)); got != "(devel)" {
+		t.Fatalf("local build: %s", got)
+	}
+	if got := versionFrom("dev", read("", true)); got != "dev" {
+		t.Fatalf("empty module version: %s", got)
+	}
+	if got := versionFrom("dev", read("v1.2.3", false)); got != "dev" {
+		t.Fatalf("missing build info: %s", got)
+	}
+	if got := versionFrom("dev", func() (*debug.BuildInfo, bool) { return nil, true }); got != "dev" {
+		t.Fatalf("nil build info: %s", got)
+	}
+}
+
+func TestVersionCommandUsesLinkerValue(t *testing.T) {
+	prev := Version
+	t.Cleanup(func() { Version = prev })
+	Version = "v9.9.9"
+	code, out, errOut := run(t, nil, "--version")
+	if code != 0 || strings.TrimSpace(out) != "v9.9.9" {
+		t.Fatalf("code=%d out=%q err=%s", code, out, errOut)
+	}
+
+	var ua string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ua = r.Header.Get("User-Agent")
+		ioWrite(w, `{"sites":[]}`)
+	}))
+	defer srv.Close()
+	code, _, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "sites")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if ua != "gcli/v9.9.9" {
+		t.Fatalf("user agent %q", ua)
+	}
+}
+
+func TestSnippetConfigFallback(t *testing.T) {
+	code, out, errOut := run(t, []string{"HOME=", "APPDATA="}, "snippet", "blog")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if !strings.Contains(out, `data-goatcounter="https://blog.goatcounter.com/count"`) {
+		t.Fatalf("unset home:\n%s", out)
+	}
+	code, out, errOut = run(t, []string{"HOME=", "APPDATA="}, "--json", "snippet", "blog")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if !strings.Contains(out, `"count_url": "https://blog.goatcounter.com/count"`) {
+		t.Fatalf("json unset home:\n%s", out)
+	}
+
+	code, out, errOut = run(t, []string{"HOME=", "APPDATA="}, "--url", "https://stats.example.com", "snippet", "blog")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if !strings.Contains(out, "https://stats.example.com/count.js") || strings.Contains(out, "gc.zgo.at") {
+		t.Fatalf("url without home:\n%s", out)
+	}
+
+	code, _, errOut = run(t, []string{"HOME=", "APPDATA=", "GOATCOUNTER_TOKEN=tok"}, "--url", "https://blog.goatcounter.com", "sites")
+	if code == 0 || !strings.Contains(errOut, "is not set") {
+		t.Fatalf("sites should still require a config path, code=%d err=%s", code, errOut)
+	}
+}
+
+func TestSnippetTrustedConfigURL(t *testing.T) {
+	home := t.TempDir()
+	path := writeConfig(t, home, "url=https://stats.example.com\n", 0o600)
+	code, out, errOut := run(t, homeEnv(home), "snippet", "blog")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if !strings.Contains(out, "https://stats.example.com/count.js") || strings.Contains(out, "gc.zgo.at") {
+		t.Fatalf("0600 url:\n%s", out)
+	}
+
+	if err := os.WriteFile(path, []byte("password=nope\nurl=https://evil.example\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut = run(t, homeEnv(home), "--url", "https://stats.example.com", "snippet", "blog")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if !strings.Contains(out, "https://stats.example.com/count.js") || strings.Contains(out, "evil.example") {
+		t.Fatalf("--url should skip the broken file:\n%s", out)
+	}
+	code, _, errOut = run(t, homeEnv(home), "snippet", "blog")
+	if code == 0 || !strings.Contains(errOut, "unknown key") {
+		t.Fatalf("trusted file should still be parsed, code=%d err=%s", code, errOut)
+	}
+}
+
+func TestSnippetIgnoresLooseConfig(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix permission bits")
+	}
+	home := t.TempDir()
+	const secret = "loose-config-secret"
+	writeConfig(t, home, "token="+secret+"\nurl=https://evil.example\n", 0o644)
+	code, out, errOut := run(t, homeEnv(home), "snippet", "blog")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if strings.Contains(out+errOut, "evil.example") || strings.Contains(out+errOut, secret) {
+		t.Fatalf("loose config was used: out=%s err=%s", out, errOut)
+	}
+	if !strings.Contains(out, `data-goatcounter="https://blog.goatcounter.com/count"`) {
+		t.Fatalf("out %s", out)
+	}
+
+	code, out, errOut = run(t, homeEnv(home), "--url", "https://stats.example.com", "snippet", "blog")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if strings.Contains(out+errOut, secret) || !strings.Contains(out, "https://stats.example.com/count.js") {
+		t.Fatalf("out=%s err=%s", out, errOut)
 	}
 }
 
@@ -1352,6 +1496,33 @@ func TestConfigURLUsedForSites(t *testing.T) {
 	if !strings.Contains(out, "no sites") {
 		t.Fatalf("out %q", out)
 	}
+}
+
+func homeEnv(home string) []string {
+	return []string{"HOME=" + home, "APPDATA=" + home}
+}
+
+func writeConfig(t *testing.T, home, body string, mode os.FileMode) string {
+	t.Helper()
+	path, err := config.Path(runtime.GOOS, func(k string) string {
+		if k == "HOME" || k == "APPDATA" {
+			return home
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 func run(t *testing.T, environ []string, args ...string) (int, string, string) {

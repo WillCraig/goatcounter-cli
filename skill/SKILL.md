@@ -12,7 +12,7 @@ description: >
 
 Use the `gcli` binary from `github.com/WillCraig/goatcounter-cli`. Pass `--json` on every command that returns data. Do not call the GoatCounter API yourself, and do not invent counts.
 
-The token is `GOATCOUNTER_TOKEN`, or `token=` in `~/.config/goatcounter/config` (`%APPDATA%\goatcounter\config` on Windows, mode `0600`). Never pass a token as a flag, put one in a URL, or write one into the repo. If a command exits 3, the token is missing, the config file is readable by others, or the API rejected it. Say so and stop. Do not ask the user to paste the token into the chat.
+The token is `GOATCOUNTER_TOKEN`, or `token=` in `~/.config/goatcounter/config` (`%APPDATA%\goatcounter\config` on Windows, mode `0600`). Never pass a token as a flag, put one in a URL, or write one into the repo. If a command exits 3, the token is missing, the config file is readable by others, or the API rejected it. Say so and stop. Do not ask the user to paste the token into the chat. `snippet` does not exit 3 for a missing file, an unset home directory, or a loose config file.
 
 `--url` is the API origin. On goatcounter.com, `stats`, `export`, and `snippet` use `https://<code>.goatcounter.com` when `--url` and the config `url=` are both unset. `sites`, `whoami`, and `site create` need an existing site origin: `--url https://<existing-code>.goatcounter.com`. For a self-hosted instance, pass that origin as `--url` (or set `url=` in the config file) on every command.
 
@@ -34,6 +34,8 @@ Exit codes: 0 success, 1 API or network error, 2 bad command line, 3 credentials
 4. Print the snippet and insert it once, in the shared HTML layout, before `</body>`:
 
    `gcli --json snippet <code>`
+
+   `snippet --url` does not read the config file. Without `--url`, a mode `0600` file supplies `url=`. A missing file, an unset home directory, or a file readable by group or other uses `https://<code>.goatcounter.com`.
 
    Use the `script` field exactly. Skip the insert if a `data-goatcounter` script is already present. Do not add it to admin, preview, draft, or email templates unless asked.
 5. Check the site's privacy page (look for a privacy route, `privacy.md`, or a footer link). If a page exists and does not mention GoatCounter, add a short factual note: pageviews are counted by GoatCounter, which does not use cookies or store IP addresses or the full User-Agent. Link `https://www.goatcounter.com/help/privacy`. If no privacy page exists, say so and ask before creating one. Do not draft a full legal policy.
