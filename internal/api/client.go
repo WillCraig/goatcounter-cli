@@ -208,13 +208,15 @@ func (c *Client) Total(ctx context.Context, base, token, start, end, path string
 }
 
 // Hits calls GET /api/v0/stats/hits.
-func (c *Client) Hits(ctx context.Context, base, token, start, end string, limit int, path string) (HitsPage, error) {
+// exclude is sent as comma-separated path IDs in exclude_paths.
+func (c *Client) Hits(ctx context.Context, base, token, start, end string, limit int, path string, exclude []int64) (HitsPage, error) {
 	q := url.Values{}
 	setRange(q, start, end)
 	setPath(q, path)
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))
 	}
+	setIDs(q, "exclude_paths", exclude)
 	var out HitsPage
 	if err := c.getJSON(ctx, base, token, "/api/v0/stats/hits", q, &out); err != nil {
 		return HitsPage{}, err
@@ -226,12 +228,15 @@ func (c *Client) Hits(ctx context.Context, base, token, start, end string, limit
 }
 
 // StatPage calls GET /api/v0/stats/{page}.
-func (c *Client) StatPage(ctx context.Context, base, token, page, start, end string, limit int, path string) (StatPage, error) {
+func (c *Client) StatPage(ctx context.Context, base, token, page, start, end string, limit, offset int, path string) (StatPage, error) {
 	q := url.Values{}
 	setRange(q, start, end)
 	setPath(q, path)
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))
+	}
+	if offset > 0 {
+		q.Set("offset", strconv.Itoa(offset))
 	}
 	var out StatPage
 	if err := c.getJSON(ctx, base, token, "/api/v0/stats/"+page, q, &out); err != nil {
@@ -244,11 +249,14 @@ func (c *Client) StatPage(ctx context.Context, base, token, page, start, end str
 }
 
 // PathRefs calls GET /api/v0/stats/hits/{pathID}.
-func (c *Client) PathRefs(ctx context.Context, base, token string, pathID int64, start, end string, limit int) (RefsPage, error) {
+func (c *Client) PathRefs(ctx context.Context, base, token string, pathID int64, start, end string, limit, offset int) (RefsPage, error) {
 	q := url.Values{}
 	setRange(q, start, end)
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))
+	}
+	if offset > 0 {
+		q.Set("offset", strconv.Itoa(offset))
 	}
 	var raw struct {
 		Refs []Ref `json:"refs"`
@@ -265,11 +273,14 @@ func (c *Client) PathRefs(ctx context.Context, base, token string, pathID int64,
 }
 
 // TopRefs calls GET /api/v0/stats/toprefs.
-func (c *Client) TopRefs(ctx context.Context, base, token, start, end string, limit int) (RefsPage, error) {
+func (c *Client) TopRefs(ctx context.Context, base, token, start, end string, limit, offset int) (RefsPage, error) {
 	q := url.Values{}
 	setRange(q, start, end)
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))
+	}
+	if offset > 0 {
+		q.Set("offset", strconv.Itoa(offset))
 	}
 	var out RefsPage
 	if err := c.getJSON(ctx, base, token, "/api/v0/stats/toprefs", q, &out); err != nil {
@@ -390,6 +401,17 @@ func setPath(q url.Values, path string) {
 	}
 	q.Set("path_by_name", "true")
 	q.Set("include_paths", path)
+}
+
+func setIDs(q url.Values, key string, ids []int64) {
+	if len(ids) == 0 {
+		return
+	}
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = strconv.FormatInt(id, 10)
+	}
+	q.Set(key, strings.Join(parts, ","))
 }
 
 func (c *Client) getJSON(ctx context.Context, base, token, path string, q url.Values, dest any) error {

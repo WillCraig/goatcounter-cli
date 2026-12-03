@@ -154,6 +154,7 @@ type options struct {
 	To                string
 	Top               int
 	TopSet            bool
+	All               bool
 	Out               string
 	Path              string
 	With              string
@@ -215,6 +216,8 @@ func parseArgs(args []string) (options, error) {
 			opts.TopSet = true
 		case "out":
 			opts.Out, err = take()
+		case "all":
+			opts.All, err = parseBoolFlag(name, value, hasValue)
 		case "id":
 			var raw string
 			raw, err = take()
@@ -302,14 +305,14 @@ func validateCommand(opts options) error {
 		if len(opts.Args) != 0 {
 			return usageErrf("sites takes no arguments")
 		}
-		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
 			return usageErrf("sites accepts only --json and --url")
 		}
 	case "whoami":
 		if len(opts.Args) != 0 {
 			return usageErrf("whoami takes no arguments")
 		}
-		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.Path != "" || opts.With != "" {
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Out != "" || opts.Path != "" || opts.With != "" {
 			return usageErrf("whoami accepts only --json and --url")
 		}
 	case "site":
@@ -327,7 +330,7 @@ func validateCommand(opts options) error {
 				return err
 			}
 		}
-		if opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
+		if opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
 			return usageErrf("site create accepts --json, --url, and --link-domain")
 		}
 	case "snippet":
@@ -337,15 +340,18 @@ func validateCommand(opts options) error {
 		if err := checkCode(opts.Args[0]); err != nil {
 			return err
 		}
-		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
 			return usageErrf("snippet accepts only --json and --url")
 		}
 	case "stats":
 		if len(opts.Args) != 1 {
-			return usageErrf("usage: gcli stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N] [--path PATH] [--with LIST]")
+			return usageErrf("usage: gcli stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N] [--all] [--path PATH] [--with LIST]")
 		}
 		if err := checkCode(opts.Args[0]); err != nil {
 			return err
+		}
+		if opts.All && opts.TopSet {
+			return usageErrf("--all and --top cannot be used together")
 		}
 		if opts.Top < 1 || opts.Top > 100 {
 			return usageErrf("--top must be from 1 to 100")
@@ -357,7 +363,7 @@ func validateCommand(opts options) error {
 			return err
 		}
 		if opts.LinkDomain != "" || opts.Out != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
-			return usageErrf("stats accepts --json, --url, --from, --to, --top, --path, and --with")
+			return usageErrf("stats accepts --json, --url, --from, --to, --top, --all, --path, and --with")
 		}
 	case "export":
 		if len(opts.Args) != 1 {
@@ -369,7 +375,7 @@ func validateCommand(opts options) error {
 		if opts.ExportIDSet && opts.StartFromHitIDSet {
 			return usageErrf("--id and --start-from-hit-id cannot be used together")
 		}
-		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.Path != "" || opts.With != "" {
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Path != "" || opts.With != "" {
 			return usageErrf("export accepts --json, --url, --out, --id, and --start-from-hit-id")
 		}
 	default:
@@ -603,19 +609,11 @@ func cmdStats(client *api.Client, opts options, token string, stdout io.Writer) 
 	if err != nil {
 		return err
 	}
-	hits, err := client.Hits(ctx, base, token, start, end, opts.Top, opts.Path)
+	hits, err := collectHits(ctx, client, base, token, start, end, opts)
 	if err != nil {
 		return err
 	}
-	var refs api.RefsPage
-	switch {
-	case opts.Path == "":
-		refs, err = client.TopRefs(ctx, base, token, start, end, opts.Top)
-	case len(hits.Hits) > 0 && hits.Hits[0].PathID != 0:
-		refs, err = client.PathRefs(ctx, base, token, hits.Hits[0].PathID, start, end, opts.Top)
-	default:
-		refs.Stats = []api.Ref{}
-	}
+	refs, err := collectRefs(ctx, client, base, token, start, end, opts, pathIDOf(hits.Hits))
 	if err != nil {
 		return err
 	}
@@ -623,15 +621,11 @@ func cmdStats(client *api.Client, opts options, token string, stdout io.Writer) 
 	if len(opts.WithPages) > 0 {
 		breakdowns = make(map[string]breakdown, len(opts.WithPages))
 		for _, page := range opts.WithPages {
-			got, err := client.StatPage(ctx, base, token, page, start, end, opts.Top, opts.Path)
+			got, err := collectBreakdown(ctx, client, base, token, start, end, page, opts)
 			if err != nil {
 				return err
 			}
-			rows := make([]breakdownRow, len(got.Stats))
-			for i, row := range got.Stats {
-				rows[i] = breakdownRow{ID: row.ID, Name: row.Name, Count: row.Count}
-			}
-			breakdowns[page] = breakdown{Rows: rows, More: got.More}
+			breakdowns[page] = got
 		}
 	}
 	pages := pagesFrom(hits.Hits)
@@ -657,7 +651,7 @@ func cmdStats(client *api.Client, opts options, token string, stdout io.Writer) 
 	if opts.JSON {
 		return writeJSON(stdout, out)
 	}
-	writeStatsText(stdout, out, opts.WithPages)
+	writeStatsText(stdout, out, opts.WithPages, opts.All)
 	return nil
 }
 
@@ -687,7 +681,7 @@ func pagesFrom(hits []api.Hit) []statsPage {
 	return pages
 }
 
-func writeStatsText(w io.Writer, out statsOut, withPages []string) {
+func writeStatsText(w io.Writer, out statsOut, withPages []string, all bool) {
 	fmt.Fprintf(w, "%s  %s\n", out.Code, out.URL)
 	if out.From != "" || out.To != "" {
 		fmt.Fprintf(w, "%s .. %s\n", blank(out.From), blank(out.To))
@@ -710,7 +704,7 @@ func writeStatsText(w io.Writer, out statsOut, withPages []string) {
 		}
 		fmt.Fprintf(w, "  %7d  %s\n", p.Count, label)
 	}
-	if out.MorePages {
+	if out.MorePages && !all {
 		fmt.Fprintln(w, "  more pages exist; raise --top")
 	}
 	fmt.Fprintln(w, "\nreferrers")
@@ -720,7 +714,7 @@ func writeStatsText(w io.Writer, out statsOut, withPages []string) {
 	for _, r := range out.Referrers {
 		fmt.Fprintf(w, "  %7d  %s%s\n", r.Count, r.Name, schemeSuffix(r.RefScheme))
 	}
-	if out.MoreReferrers {
+	if out.MoreReferrers && !all {
 		fmt.Fprintln(w, "  more referrers exist; raise --top")
 	}
 	for _, page := range withPages {
@@ -736,7 +730,7 @@ func writeStatsText(w io.Writer, out statsOut, withPages []string) {
 			}
 			fmt.Fprintf(w, "  %7d  %s%s\n", row.Count, name, percentSuffix(row.Count, out.TotalUTC))
 		}
-		if b.More {
+		if b.More && !all {
 			fmt.Fprintf(w, "  more %s exist; raise --top\n", page)
 		}
 	}
@@ -1224,10 +1218,13 @@ Commands:
       an unset HOME or APPDATA, or a file readable by group or other uses
       https://<code>.goatcounter.com. A mode-0600 file still supplies url=.
 
-  stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N] [--path PATH] [--with LIST]
+  stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N] [--all] [--path PATH] [--with LIST]
       Total visitors, the daily series, top pages, and top referrers.
       Dates are inclusive UTC days. Omitted dates use the API default
       (about the last 7 days). --top is 1 to 100 and defaults to 10.
+      --all repeats a call until every row is collected, or 100 pages.
+      It cannot be combined with --top. Hits are paged with exclude_paths.
+      Breakdowns and path referrers are paged with offset. sizes is not paged.
       Text prints visitors, events, utc visitors, and one day and daily
       count per line. Hourly counts are included in JSON only.
       --path limits the totals, pages, breakdowns, and referrers to one
