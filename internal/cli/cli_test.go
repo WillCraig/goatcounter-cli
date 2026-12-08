@@ -87,23 +87,27 @@ func TestVersionFrom(t *testing.T) {
 			return &debug.BuildInfo{Main: debug.Module{Version: v}}, true
 		}
 	}
-	if got := versionFrom("v1.2.3", read("v9.9.9", true)); got != "v1.2.3" {
+	if got := versionFrom("v1.2.3", read("v9.9.9", true)); got != "1.2.3" {
 		t.Fatalf("linker value: %s", got)
 	}
-	if got := versionFrom("dev", read("v1.2.3", true)); got != "v1.2.3" {
+	if got := versionFrom("dev", read("v1.2.3", true)); got != "1.2.3" {
 		t.Fatalf("module version: %s", got)
 	}
-	if got := versionFrom("dev", read("(devel)", true)); got != "(devel)" {
-		t.Fatalf("local build: %s", got)
+	want := unknownVersion()
+	if got := versionFrom("dev", read("(devel)", true)); got != want {
+		t.Fatalf("local build: %s want %s", got, want)
 	}
-	if got := versionFrom("dev", read("", true)); got != "dev" {
-		t.Fatalf("empty module version: %s", got)
+	if got := versionFrom("dev", read("", true)); got != want {
+		t.Fatalf("empty module version: %s want %s", got, want)
 	}
-	if got := versionFrom("dev", read("v1.2.3", false)); got != "dev" {
-		t.Fatalf("missing build info: %s", got)
+	if got := versionFrom("dev", read("v1.2.3", false)); got != want {
+		t.Fatalf("missing build info: %s want %s", got, want)
 	}
-	if got := versionFrom("dev", func() (*debug.BuildInfo, bool) { return nil, true }); got != "dev" {
-		t.Fatalf("nil build info: %s", got)
+	if got := versionFrom("dev", func() (*debug.BuildInfo, bool) { return nil, true }); got != want {
+		t.Fatalf("nil build info: %s want %s", got, want)
+	}
+	if want != "0.1.0+unknown" {
+		t.Fatalf("fallback: %s", want)
 	}
 }
 
@@ -112,7 +116,7 @@ func TestVersionCommandUsesLinkerValue(t *testing.T) {
 	t.Cleanup(func() { Version = prev })
 	Version = "v9.9.9"
 	code, out, errOut := run(t, nil, "--version")
-	if code != 0 || strings.TrimSpace(out) != "v9.9.9" {
+	if code != 0 || strings.TrimSpace(out) != "9.9.9" {
 		t.Fatalf("code=%d out=%q err=%s", code, out, errOut)
 	}
 
@@ -126,7 +130,7 @@ func TestVersionCommandUsesLinkerValue(t *testing.T) {
 	if code != 0 {
 		t.Fatal(errOut)
 	}
-	if ua != "gcli/v9.9.9" {
+	if ua != "gcli/9.9.9" {
 		t.Fatalf("user agent %q", ua)
 	}
 }

@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: vet and test
@@ -14,8 +17,51 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version: stable
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
       - run: go vet ./...
       - run: go test ./...
+      - run: bun test
+      - name: Check version
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+          PR_BODY: ${{ github.event.pull_request.body || '' }}
+          BASE_REF: ${{ github.event.pull_request.base.ref && format('origin/{0}', github.event.pull_request.base.ref) || 'origin/main' }}
+        run: bun scripts/version.ts --check
+      - name: Check built binary reports the computed version
+        shell: bash
+        run: |
+          VERSION=$(bun scripts/version.ts)
+          go build -trimpath -ldflags "-s -w -X github.com/WillCraig/goatcounter-cli/internal/cli.Version=${VERSION}" -o gcli-check ./cmd/gcli
+          PRINTED=$("./gcli-check" --version)
+          if [ "$PRINTED" != "$VERSION" ]; then
+            echo "Built binary reports $PRINTED, computed version is $VERSION" >&2
+            exit 1
+          fi
+
+  tag:
+    # Creates vX.Y.Z on every push to main (see AGENTS.md "Versioning
+    # (hard rule)"). Only this job may write tags. A tag pushed with
+    # GITHUB_TOKEN does not start push:tags workflows, so the release
+    # workflow stays manually dispatched (see release.yml).
+    name: tag
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun scripts/tag.ts
