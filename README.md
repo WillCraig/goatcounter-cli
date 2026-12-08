@@ -38,7 +38,7 @@ The script does not use sudo. It installs to `~/.local/bin` unless `GCLI_INSTALL
 curl -fsSL https://raw.githubusercontent.com/WillCraig/goatcounter-cli/main/install.sh | sh
 ```
 
-Pin a version with `GCLI_VERSION=v0.1.0`.
+Pin a version with `GCLI_VERSION=v0.1.1`.
 
 ### From source
 
@@ -46,7 +46,7 @@ Pin a version with `GCLI_VERSION=v0.1.0`.
 go install github.com/WillCraig/goatcounter-cli/cmd/gcli@latest
 ```
 
-`gcli --version` prints the module version from that install. A local `go build` may print `(devel)`. A release binary prints the tag GoReleaser linked in.
+`gcli --version` prints `MAJOR.MINOR.PATCH` (see `AGENTS.md`). A local `go build` without a version stamp prints `0.1.0+unknown`. A release binary prints the git-derived version GoReleaser linked in.
 
 ## Configure
 
