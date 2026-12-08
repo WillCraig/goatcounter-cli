@@ -282,7 +282,7 @@ describe("built product parity", () => {
     try {
       const version = execSync("bun scripts/version.ts", { encoding: "utf8", cwd: repoRoot }).trim();
       expect(isValidVersion(version)).toBe(true);
-      const out = join(dir, "gcli");
+      const out = join(dir, process.platform === "win32" ? "gcli.exe" : "gcli");
       execSync(
         `go build -trimpath -ldflags "-s -w -X github.com/WillCraig/goatcounter-cli/internal/cli.Version=${version}" -o ${out} ./cmd/gcli`,
         { encoding: "utf8", cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"] },
