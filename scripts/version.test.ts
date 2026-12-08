@@ -275,6 +275,8 @@ describe("tag idempotency", () => {
 describe("built product parity", () => {
   const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 
+  // A cold Go build cache on CI takes a while; bun's default test
+  // timeout is 5s, so allow 120s.
   it("a binary built with the computed version prints it from --version", () => {
     const dir = mkdtempSync(join(tmpdir(), "gcli-build-"));
     try {
@@ -290,7 +292,7 @@ describe("built product parity", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 120000);
 
   it("a plain go build without git history falls back instead of crashing", () => {
     // The fallback (0.1.0+unknown) is exercised in the Go test suite
