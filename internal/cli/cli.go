@@ -30,7 +30,9 @@ import (
 // runtime/debug.ReadBuildInfo so go install of a tagged module prints that
 // version. A local go build with no stamp and no usable module version
 // falls back to "MAJOR.MINOR.0+unknown" (from the checked-in VERSION
-// file) instead of crashing when git history is missing.
+// file) instead of crashing when git history is missing. A VCS
+// pseudo-version (v0.0.0-…) from a plain in-clone go build counts as
+// no usable module version and also falls back.
 var Version = "dev"
 
 // unknownVersion reports the checked-in MAJOR.MINOR line with a clearly
@@ -62,10 +64,19 @@ func versionFrom(linked string, read func() (*debug.BuildInfo, bool)) string {
 		return stripV(linked)
 	}
 	info, ok := read()
-	if ok && info != nil && info.Main.Version != "" && info.Main.Version != "(devel)" {
+	if ok && info != nil && info.Main.Version != "" && info.Main.Version != "(devel)" && !isPseudoVersion(info.Main.Version) {
 		return stripV(info.Main.Version)
 	}
 	return unknownVersion()
+}
+
+// isPseudoVersion reports whether a module version is a VCS
+// pseudo-version (v0.0.0-20260101000000-abcdef…) rather than a tagged
+// release. A plain in-clone go build stamps one of these via VCS
+// stamping; it is not the git-derived MAJOR.MINOR.PATCH, so callers
+// treat it as unusable and fall back to unknownVersion.
+func isPseudoVersion(v string) bool {
+	return strings.HasPrefix(stripV(v), "0.0.0-")
 }
 
 // Export polling defaults. Tests shorten them.

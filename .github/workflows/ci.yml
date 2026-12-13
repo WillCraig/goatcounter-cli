@@ -64,4 +64,10 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
+      # Annotated-tag creation needs a git identity; a fresh CI runner
+      # has none configured (actions/checkout sets credentials only).
+      - name: Configure git identity for tagging
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
       - run: bun scripts/tag.ts

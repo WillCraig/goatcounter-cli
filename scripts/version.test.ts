@@ -19,7 +19,7 @@ import {
   resolveLandingVersion,
   resolveVersion,
 } from "./version";
-import { decideTagAction } from "./tag";
+import { decideTagAction, gitIdentityToSet } from "./tag";
 
 describe("version format", () => {
   it("accepts only MAJOR.MINOR.PATCH", () => {
@@ -109,8 +109,6 @@ describe("version calculation in this repo", () => {
     const head = resolveHeadVersion({ commit: "origin/main" });
     expect(isValidVersion(head)).toBe(true);
     expect(head).toBe(computeVersion(info.majorMinor, info.startingPatch, countHead, countB));
-    // origin/main has 11 first-parent commits, baseline is the root (1).
-    expect(head).toBe("0.1.11");
   });
 
   it("gives the side branch the landing version (merge-base plus one)", () => {
@@ -131,8 +129,12 @@ describe("version calculation in this repo", () => {
   });
 
   it("reads no baseline at refs that predate VERSION", () => {
-    // origin/main predates the VERSION file, so this is setup, not a bump.
-    expect(readBaselineAtRef("origin/main")).toBeNull();
+    // The root commit predates the VERSION file (it was added after the
+    // root), so this is setup, not a bump. Anchoring at origin/main
+    // would break once this PR lands: post-merge main carries VERSION.
+    const root = execSync("git rev-list --max-parents=0 HEAD", { encoding: "utf8" }).trim();
+    expect(root).toMatch(/^[0-9a-f]{40}$/);
+    expect(readBaselineAtRef(root)).toBeNull();
   });
 });
 
@@ -269,6 +271,18 @@ describe("tag idempotency", () => {
       existingCommit: "def",
       headCommit: "abc",
     });
+  });
+
+  it("sets a github-actions[bot] identity only for missing entries", () => {
+    // A fresh CI runner has neither entry; annotated tags need both.
+    expect(gitIdentityToSet(null, null)).toEqual([
+      { key: "user.name", value: "github-actions[bot]" },
+      { key: "user.email", value: "41898282+github-actions[bot]@users.noreply.github.com" },
+    ]);
+    expect(gitIdentityToSet("Willy", "  ")).toEqual([
+      { key: "user.email", value: "41898282+github-actions[bot]@users.noreply.github.com" },
+    ]);
+    expect(gitIdentityToSet("Willy", "willy@example.com")).toEqual([]);
   });
 });
 

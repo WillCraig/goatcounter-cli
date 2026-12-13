@@ -7,6 +7,10 @@ import { execSync } from "node:child_process";
  * Idempotent: if vX.Y.Z already points at HEAD, do nothing (exit 0).
  * If it points at a different commit, fail loudly (exit 1).
  * Otherwise create the annotated tag and push it to origin.
+ *
+ * Annotated-tag creation needs a git identity. A fresh CI runner has
+ * none configured, so a missing user.name/user.email is set to the
+ * github-actions[bot] identity here (the CI tag job sets the same).
  */
 
 function git(args: string): string {
@@ -27,6 +31,34 @@ export function decideTagAction(
   if (existingCommit === null) return { action: "created", tag };
   if (existingCommit === headCommit) return { action: "exists", tag };
   return { action: "conflict", tag, existingCommit, headCommit };
+}
+
+export const GIT_BOT_NAME = "github-actions[bot]";
+export const GIT_BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com";
+
+/** Pure decision: which identity entries are missing and must be set. */
+export function gitIdentityToSet(
+  currentName: string | null,
+  currentEmail: string | null,
+): Array<{ key: string; value: string }> {
+  const missing: Array<{ key: string; value: string }> = [];
+  if (!currentName?.trim()) missing.push({ key: "user.name", value: GIT_BOT_NAME });
+  if (!currentEmail?.trim()) missing.push({ key: "user.email", value: GIT_BOT_EMAIL });
+  return missing;
+}
+
+/** Set a github-actions[bot] identity for any missing identity entry. */
+export function ensureGitIdentity(): void {
+  const read = (key: string): string => {
+    try {
+      return git(`config ${key}`);
+    } catch {
+      return "";
+    }
+  };
+  for (const { key, value } of gitIdentityToSet(read("user.name"), read("user.email"))) {
+    git(`config ${key} '${value}'`);
+  }
 }
 
 export function resolveTagTarget(tag: string): string | null {
@@ -57,6 +89,7 @@ function main(): void {
     );
     process.exit(1);
   }
+  ensureGitIdentity();
   execSync(`git tag -a ${tag} -m "${tag}"`, { stdio: "inherit" });
   execSync(`git push origin ${tag}`, { stdio: "inherit" });
   console.log(`Created and pushed ${tag}`);

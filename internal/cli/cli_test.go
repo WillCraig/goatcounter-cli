@@ -97,6 +97,14 @@ func TestVersionFrom(t *testing.T) {
 	if got := versionFrom("dev", read("(devel)", true)); got != want {
 		t.Fatalf("local build: %s want %s", got, want)
 	}
+	// A plain in-clone go build gets a VCS pseudo-version stamped as
+	// the module version; that is not a usable release version.
+	if got := versionFrom("dev", read("v0.0.0-20261208191128-d88ad6a09d24", true)); got != want {
+		t.Fatalf("v-prefixed pseudo-version: %s want %s", got, want)
+	}
+	if got := versionFrom("dev", read("0.0.0-20261208191128-d88ad6a09d24", true)); got != want {
+		t.Fatalf("pseudo-version: %s want %s", got, want)
+	}
 	if got := versionFrom("dev", read("", true)); got != want {
 		t.Fatalf("empty module version: %s want %s", got, want)
 	}
