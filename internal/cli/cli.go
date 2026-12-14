@@ -18,16 +18,42 @@ import (
 	"strings"
 	"time"
 
+	gcli "github.com/WillCraig/goatcounter-cli"
 	"github.com/WillCraig/goatcounter-cli/internal/api"
 	"github.com/WillCraig/goatcounter-cli/internal/config"
 )
 
-// Version is the release version. GoReleaser overrides it with -X.
+// Version is the release version. The build stamps it with the
+// git-derived MAJOR.MINOR.PATCH from scripts/version.ts via
+// -X github.com/WillCraig/goatcounter-cli/internal/cli.Version.
 // When it is still "dev", versionString uses the module version from
 // runtime/debug.ReadBuildInfo so go install of a tagged module prints that
-// version. A local go build reports whatever Main.Version build info has,
-// usually "(devel)".
+// version. A local go build with no stamp and no usable module version
+// falls back to "MAJOR.MINOR.0+unknown" (from the checked-in VERSION
+// file) instead of crashing when git history is missing. A VCS
+// pseudo-version (v0.0.0-…) from a plain in-clone go build counts as
+// no usable module version and also falls back.
 var Version = "dev"
+
+// unknownVersion reports the checked-in MAJOR.MINOR line with a clearly
+// marked unknown PATCH, used when no git-derived version is available.
+func unknownVersion() string {
+	if mm := gcli.MajorMinor(); mm != "" {
+		if parts := strings.Split(mm, "."); len(parts) == 2 {
+			return parts[0] + "." + parts[1] + ".0+unknown"
+		}
+	}
+	return "unknown"
+}
+
+// stripV removes the leading "v" from a tag-style version ("v0.1.11")
+// so every report is MAJOR.MINOR.PATCH.
+func stripV(s string) string {
+	if len(s) > 2 && s[0] == 'v' && s[1] >= '0' && s[1] <= '9' {
+		return s[1:]
+	}
+	return s
+}
 
 func versionString() string {
 	return versionFrom(Version, debug.ReadBuildInfo)
@@ -35,13 +61,22 @@ func versionString() string {
 
 func versionFrom(linked string, read func() (*debug.BuildInfo, bool)) string {
 	if linked != "dev" {
-		return linked
+		return stripV(linked)
 	}
 	info, ok := read()
-	if !ok || info == nil || info.Main.Version == "" {
-		return "dev"
+	if ok && info != nil && info.Main.Version != "" && info.Main.Version != "(devel)" && !isPseudoVersion(info.Main.Version) {
+		return stripV(info.Main.Version)
 	}
-	return info.Main.Version
+	return unknownVersion()
+}
+
+// isPseudoVersion reports whether a module version is a VCS
+// pseudo-version (v0.0.0-20260101000000-abcdef…) rather than a tagged
+// release. A plain in-clone go build stamps one of these via VCS
+// stamping; it is not the git-derived MAJOR.MINOR.PATCH, so callers
+// treat it as unusable and fall back to unknownVersion.
+func isPseudoVersion(v string) bool {
+	return strings.HasPrefix(stripV(v), "0.0.0-")
 }
 
 // Export polling defaults. Tests shorten them.
