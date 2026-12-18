@@ -275,6 +275,63 @@ func TestStatsAllPathReferrersAndPageCap(t *testing.T) {
 	}
 }
 
+func TestStatsAllPathHitsPageUntilMoreClears(t *testing.T) {
+	var hits, refs int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch r.URL.Path {
+		case "/api/v0/stats/total":
+			ioWrite(w, `{"total":3,"total_events":0,"total_utc":3}`)
+		case "/api/v0/stats/hits":
+			hits++
+			if q.Get("path_by_name") != "true" || q.Get("include_paths") != "/posts/hello" || q.Get("limit") != "100" {
+				t.Errorf("hits query %s", r.URL.RawQuery)
+			}
+			switch q.Get("exclude_paths") {
+			case "":
+				ioWrite(w, `{"hits":[{"count":2,"path_id":42,"path":"/posts/hello","title":"Hello"}],"more":true}`)
+			case "42":
+				ioWrite(w, `{"hits":[{"count":1,"path_id":43,"path":"/posts/hello/2"}],"more":false}`)
+			default:
+				t.Errorf("exclude_paths %q", q.Get("exclude_paths"))
+				http.NotFound(w, r)
+			}
+		case "/api/v0/stats/hits/42":
+			refs++
+			ioWrite(w, `{"refs":[{"name":"Google","count":3}],"more":false}`)
+		default:
+			t.Errorf("unexpected %s %s", r.URL.Path, r.URL.RawQuery)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	args := []string{"--url", srv.URL, "stats", "blog", "--all", "--path", "/posts/hello"}
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, args...)
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	if hits != 2 || refs != 1 {
+		t.Fatalf("hits=%d refs=%d", hits, refs)
+	}
+	if !strings.Contains(out, "/posts/hello  Hello") || !strings.Contains(out, "/posts/hello/2") || strings.Contains(out, "raise --top") {
+		t.Fatalf("text:\n%s", out)
+	}
+
+	code, out, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, append([]string{"--json"}, args...)...)
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(err)
+	}
+	pages, _ := doc["pages"].([]any)
+	if len(pages) != 2 || doc["more_pages"] != false {
+		t.Fatalf("pages %+v more_pages %+v", pages, doc["more_pages"])
+	}
+}
+
 func TestStatsAllRateLimit(t *testing.T) {
 	var mu sync.Mutex
 	var inflight, maxInflight, hits, toprefs int

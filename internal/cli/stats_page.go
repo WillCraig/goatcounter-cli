@@ -21,9 +21,7 @@ func statsLimit(opts options) int {
 
 func collectHits(ctx context.Context, client *api.Client, base, token, start, end string, opts options) (api.HitsPage, error) {
 	limit := statsLimit(opts)
-	// path_by_name makes exclude_paths a list of names, so a path filter
-	// is one hits call. --all still pages that path's referrers by offset.
-	if !opts.All || opts.Path != "" {
+	if !opts.All {
 		return client.Hits(ctx, base, token, start, end, limit, opts.Path, nil)
 	}
 	var (
