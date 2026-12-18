@@ -136,7 +136,17 @@ func (c *Client) http() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
-	return http.DefaultClient
+	return &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("stopped after 5 redirects")
+			}
+			if req.URL.Host != via[0].URL.Host {
+				return errors.New("refusing to follow a redirect to a different host")
+			}
+			return nil
+		},
+	}
 }
 
 func (c *Client) userAgent() string {

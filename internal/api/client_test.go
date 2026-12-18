@@ -533,6 +533,26 @@ func TestRefuseCrossHostRedirect(t *testing.T) {
 	}
 }
 
+func TestZeroClientRefusesCrossHostRedirect(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("followed redirect to a different host")
+		if r.Header.Get("Authorization") != "" {
+			t.Error("authorization forwarded")
+		}
+	}))
+	defer other.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/api/v0/sites", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	var client Client
+	_, err := client.ListSites(context.Background(), srv.URL, "tok-redirect")
+	if err == nil || !strings.Contains(err.Error(), "different host") {
+		t.Fatalf("err %v", err)
+	}
+}
+
 type errString string
 
 func (e errString) Error() string { return string(e) }
