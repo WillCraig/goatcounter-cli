@@ -726,16 +726,16 @@ func writeStatsText(w io.Writer, out statsOut, withPages []string, all bool) {
 	}
 	fmt.Fprintf(w, "visitors: %d\nevents: %d\nutc visitors: %d\n", out.Total, out.TotalEvents, out.TotalUTC)
 	for _, d := range out.ByDay {
-		fmt.Fprintf(w, "%s  %d\n", d.Day, d.Daily)
+		fmt.Fprintf(w, "%s  %d\n", safeText(d.Day), d.Daily)
 	}
 	fmt.Fprintf(w, "\npages\n")
 	if len(out.Pages) == 0 {
 		fmt.Fprintln(w, "  (none)")
 	}
 	for _, p := range out.Pages {
-		label := p.Path
+		label := safeText(p.Path)
 		if p.Title != "" {
-			label += "  " + p.Title
+			label += "  " + safeText(p.Title)
 		}
 		if p.Event {
 			label += "  (event)"
@@ -750,7 +750,7 @@ func writeStatsText(w io.Writer, out statsOut, withPages []string, all bool) {
 		fmt.Fprintln(w, "  (none)")
 	}
 	for _, r := range out.Referrers {
-		fmt.Fprintf(w, "  %7d  %s%s\n", r.Count, r.Name, schemeSuffix(r.RefScheme))
+		fmt.Fprintf(w, "  %7d  %s%s\n", r.Count, safeText(r.Name), schemeSuffix(safeText(r.RefScheme)))
 	}
 	if out.MoreReferrers && !all {
 		fmt.Fprintln(w, "  more referrers exist; raise --top")
@@ -762,9 +762,9 @@ func writeStatsText(w io.Writer, out statsOut, withPages []string, all bool) {
 			fmt.Fprintln(w, "  (none)")
 		}
 		for _, row := range b.Rows {
-			name := row.Name
+			name := safeText(row.Name)
 			if name == "" {
-				name = row.ID
+				name = safeText(row.ID)
 			}
 			fmt.Fprintf(w, "  %7d  %s%s\n", row.Count, name, percentSuffix(row.Count, out.TotalUTC))
 		}
@@ -772,6 +772,17 @@ func writeStatsText(w io.Writer, out statsOut, withPages []string, all bool) {
 			fmt.Fprintf(w, "  more %s exist; raise --top\n", page)
 		}
 	}
+}
+
+// safeText strips C0 (0x00-0x1F), DEL, and C1 (0x80-0x9F) control
+// characters from site-supplied text before it reaches the terminal.
+func safeText(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r <= 0x1F || (r >= 0x7F && r <= 0x9F) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 func schemeSuffix(scheme string) string {

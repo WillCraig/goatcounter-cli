@@ -662,6 +662,64 @@ func TestStatsTopUsage(t *testing.T) {
 	}
 }
 
+func TestStatsTextStripsControlBytes(t *testing.T) {
+	const (
+		day       = "2026-11-01\x1b]0;day\x07"
+		path      = "/x\x1b[2J"
+		title     = "Hello \x1b]0;PWNED\x07\x1b[2J"
+		refName   = "evil.example \x1b]0;PWNED\x07"
+		refScheme = "g\x1b[?25l"
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v0/stats/total":
+			ioWrite(w, `{"total":4,"total_events":0,"total_utc":4,"stats":[{"day":"2026-11-01\u001b]0;day\u0007","daily":4}]}`)
+		case "/api/v0/stats/hits":
+			ioWrite(w, `{"hits":[{"count":4,"path_id":1,"path":"/x\u001b[2J","title":"Hello \u001b]0;PWNED\u0007\u001b[2J"}],"more":false}`)
+		case "/api/v0/stats/toprefs":
+			ioWrite(w, `{"stats":[{"name":"evil.example \u001b]0;PWNED\u0007","count":4,"ref_scheme":"g\u001b[?25l"}],"more":false}`)
+		case "/api/v0/stats/browsers":
+			ioWrite(w, `{"stats":[{"name":"Firefox\u001b[2J","count":4},{"id":"id\u001b[2J","name":"","count":1}],"more":false}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	args := []string{"--url", srv.URL, "stats", "blog", "--from", "2026-11-01", "--to", "2026-11-01", "--with", "browsers"}
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, args...)
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	for i := 0; i < len(out); i++ {
+		b := out[i]
+		if (b < 0x20 && b != '\n') || b == 0x7F || (b >= 0x80 && b <= 0x9F) {
+			t.Fatalf("control byte %#x in stdout:\n%q", b, out)
+		}
+	}
+	for _, want := range []string{"2026-11-01]0;day  4", "/x[2J  Hello ]0;PWNED[2J", "evil.example ]0;PWNED  g[?25l", "Firefox[2J", "id[2J"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing sanitized text %q:\n%s", want, out)
+		}
+	}
+
+	code, out, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, append([]string{"--json"}, args...)...)
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(err)
+	}
+	gotDay := doc["by_day"].([]any)[0].(map[string]any)["day"]
+	gotPage := doc["pages"].([]any)[0].(map[string]any)
+	gotRef := doc["referrers"].([]any)[0].(map[string]any)
+	gotBreakdown := doc["breakdowns"].(map[string]any)["browsers"].(map[string]any)["rows"].([]any)[0].(map[string]any)
+	if gotDay != day || gotPage["path"] != path || gotPage["title"] != title || gotRef["name"] != refName || gotRef["ref_scheme"] != refScheme || gotBreakdown["name"] != "Firefox\x1b[2J" {
+		t.Fatalf("json was modified:\n%s", out)
+	}
+}
+
 func TestStatsWithAllPagesAndOmittedWith(t *testing.T) {
 	var paths []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
