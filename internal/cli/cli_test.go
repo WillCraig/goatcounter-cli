@@ -653,6 +653,15 @@ func TestStatsWithUsage(t *testing.T) {
 	}
 }
 
+func TestStatsTopUsage(t *testing.T) {
+	for _, raw := range []string{"abc", "1e3", ""} {
+		code, _, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "stats", "blog", "--top", raw)
+		if code != exitUsage || !strings.Contains(errOut, "--top must be a number") {
+			t.Fatalf("--top %q code=%d err=%s", raw, code, errOut)
+		}
+	}
+}
+
 func TestStatsWithAllPagesAndOmittedWith(t *testing.T) {
 	var paths []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

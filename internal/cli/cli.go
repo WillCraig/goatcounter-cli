@@ -248,6 +248,9 @@ func parseArgs(args []string) (options, error) {
 				return opts, err
 			}
 			opts.Top, err = strconv.Atoi(raw)
+			if err != nil {
+				return opts, usageErrf("--top must be a number")
+			}
 			opts.TopSet = true
 		case "out":
 			opts.Out, err = take()
