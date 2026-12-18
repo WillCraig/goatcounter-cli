@@ -493,6 +493,18 @@ func TestNormalizeBase(t *testing.T) {
 	if err != nil || got != "https://stats.example.com" {
 		t.Fatalf("got %q err %v", got, err)
 	}
+	for _, raw := range []string{
+		`https://x.com"onload=alert(1)`,
+		"https://x.com'onload=1",
+		"https://x.com<svg",
+		"https://x.com>",
+		"https://x\u00a0.com",
+		"https://x\u2003.com",
+	} {
+		if _, err := NormalizeBase(raw); err == nil {
+			t.Errorf("invalid host accepted: %q", raw)
+		}
+	}
 }
 
 func TestRefuseCrossHostRedirect(t *testing.T) {
