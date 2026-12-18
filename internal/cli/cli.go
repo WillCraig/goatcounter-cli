@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -1074,7 +1075,7 @@ func snippetFor(base string) (script, countURL string, err error) {
 	if isGoatcounterHost(u.Host) {
 		src = "//gc.zgo.at/count.js"
 	}
-	script = "<script data-goatcounter=\"" + countURL + "\"\n        async src=\"" + src + "\"></script>"
+	script = "<script data-goatcounter=\"" + html.EscapeString(countURL) + "\"\n        async src=\"" + html.EscapeString(src) + "\"></script>"
 	return script, countURL, nil
 }
 

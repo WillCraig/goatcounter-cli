@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // rateLimitMissingWait is how long to sleep on HTTP 429 when
@@ -730,6 +731,9 @@ func NormalizeBase(raw string) (string, error) {
 	}
 	if u.Host == "" {
 		return "", fmt.Errorf("api url %q has no host", raw)
+	}
+	if strings.ContainsAny(u.Host, "\"'<>") || strings.IndexFunc(u.Host, unicode.IsSpace) >= 0 {
+		return "", fmt.Errorf("api url %q has an invalid host", raw)
 	}
 	if u.User != nil {
 		return "", errors.New("api url must not contain credentials")

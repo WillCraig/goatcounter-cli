@@ -78,6 +78,32 @@ func TestSnippet(t *testing.T) {
 	}
 }
 
+func TestSnippetRejectsInvalidHost(t *testing.T) {
+	for _, raw := range []string{
+		`https://x.com"onload=alert(1)`,
+		"https://x.com'onload=1",
+		"https://x.com<svg",
+		"https://x.com>",
+		"https://x\u00a0.com",
+		"https://x\u2003.com",
+	} {
+		code, out, errOut := run(t, nil, "--url", raw, "snippet", "blog")
+		if code != exitUsage || out != "" || !strings.Contains(errOut, "invalid host") {
+			t.Fatalf("--url %q code=%d out=%q err=%s", raw, code, out, errOut)
+		}
+	}
+}
+
+func TestSnippetEscapesAttributes(t *testing.T) {
+	script, _, err := snippetFor(`https://stats.example.com/?x="<&`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(script, `"<&`) || !strings.Contains(script, "&#34;&lt;&amp;") {
+		t.Fatalf("script not escaped:\n%s", script)
+	}
+}
+
 func TestVersionFrom(t *testing.T) {
 	read := func(v string, ok bool) func() (*debug.BuildInfo, bool) {
 		return func() (*debug.BuildInfo, bool) {
