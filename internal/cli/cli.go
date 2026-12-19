@@ -512,7 +512,7 @@ func cmdSites(client *api.Client, opts options, token string, stdout io.Writer) 
 		return nil
 	}
 	for _, row := range rows {
-		fmt.Fprintf(stdout, "%d\t%s\t%s\t%s\n", row.ID, row.Code, row.Dashboard, row.LinkDomain)
+		fmt.Fprintf(stdout, "%d  %s  %s  %s\n", row.ID, safeText(row.Code), safeText(row.Dashboard), safeText(row.LinkDomain))
 	}
 	return nil
 }
@@ -534,7 +534,7 @@ func cmdWhoami(client *api.Client, opts options, token string, stdout io.Writer)
 			"permissions": perms,
 		})
 	}
-	fmt.Fprintf(stdout, "name: %s\n", info.Name)
+	fmt.Fprintf(stdout, "name: %s\n", safeText(info.Name))
 	if len(info.Sites) == 0 {
 		fmt.Fprintln(stdout, "sites:")
 	} else {
@@ -604,7 +604,7 @@ func cmdSiteCreate(client *api.Client, opts options, token string, stdout io.Wri
 	if opts.JSON {
 		return writeJSON(stdout, map[string]any{"site": row})
 	}
-	fmt.Fprintf(stdout, "created %s\ndashboard: %s\n", row.Code, row.Dashboard)
+	fmt.Fprintf(stdout, "created %s\ndashboard: %s\n", safeText(row.Code), safeText(row.Dashboard))
 	return nil
 }
 
