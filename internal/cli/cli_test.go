@@ -774,6 +774,132 @@ func TestStatsTopUsage(t *testing.T) {
 	}
 }
 
+func TestStatsInvertedRangeUsage(t *testing.T) {
+	var requests int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	cases := []struct {
+		name     string
+		environ  []string
+		args     []string
+		wantFrom string
+	}{
+		{
+			name:     "text",
+			environ:  []string{"GOATCOUNTER_TOKEN=tok"},
+			args:     []string{"--url", srv.URL, "stats", "blog", "--from", "2026-12-10", "--to", "2026-12-01"},
+			wantFrom: "--from",
+		},
+		{
+			name:     "cross year",
+			environ:  []string{"GOATCOUNTER_TOKEN=tok"},
+			args:     []string{"--url", srv.URL, "stats", "blog", "--from", "2027-01-01", "--to", "2026-12-31"},
+			wantFrom: "--from",
+		},
+		{
+			name:     "before config and token",
+			environ:  []string{"HOME=", "APPDATA="},
+			args:     []string{"--url", srv.URL, "stats", "blog", "--from", "2026-12-10", "--to", "2026-12-01"},
+			wantFrom: "--from",
+		},
+	}
+	for _, tc := range cases {
+		code, out, errOut := run(t, tc.environ, tc.args...)
+		if code != exitUsage || out != "" {
+			t.Fatalf("%s: code=%d out=%q err=%s", tc.name, code, out, errOut)
+		}
+		for _, want := range []string{tc.wantFrom, "--to", "inverted"} {
+			if !strings.Contains(errOut, want) {
+				t.Errorf("%s: missing %q in error: %s", tc.name, want, errOut)
+			}
+		}
+	}
+	if requests != 0 {
+		t.Fatalf("inverted range made %d requests", requests)
+	}
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--json", "--url", srv.URL, "stats", "blog", "--from", "2026-12-10", "--to", "2026-12-01")
+	if code != exitUsage || out != "" {
+		t.Fatalf("json: code=%d out=%q err=%s", code, out, errOut)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(errOut), &doc); err != nil {
+		t.Fatal(errOut)
+	}
+	if doc["exit_code"] != float64(exitUsage) {
+		t.Fatalf("doc %+v", doc)
+	}
+	msg, _ := doc["error"].(string)
+	for _, want := range []string{"--from", "--to", "inverted"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("json error missing %q: %s", want, errOut)
+		}
+	}
+	if requests != 0 {
+		t.Fatalf("inverted JSON range made %d requests", requests)
+	}
+}
+
+func TestStatsRangeValidationBoundaries(t *testing.T) {
+	var requests int
+	var gotStart, gotEnd string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		switch r.URL.Path {
+		case "/api/v0/stats/total":
+			gotStart = r.URL.Query().Get("start")
+			gotEnd = r.URL.Query().Get("end")
+			ioWrite(w, `{"total":0,"total_events":0,"total_utc":0}`)
+		case "/api/v0/stats/hits":
+			ioWrite(w, `{"hits":[],"more":false}`)
+		case "/api/v0/stats/toprefs":
+			ioWrite(w, `{"stats":[],"more":false}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cases := []struct {
+		name      string
+		from      string
+		to        string
+		wantStart string
+		wantEnd   string
+	}{
+		{"year boundary", "2026-12-31", "2027-01-01", "2026-12-31T00:00:00Z", "2027-01-01T23:59:59Z"},
+		{"equal dates", "2026-12-10", "2026-12-10", "2026-12-10T00:00:00Z", "2026-12-10T23:59:59Z"},
+		{"only from", "2026-12-10", "", "2026-12-10T00:00:00Z", ""},
+		{"only to", "", "2026-12-10", "", "2026-12-10T23:59:59Z"},
+		{"omitted", "", "", "", ""},
+	}
+	for _, tc := range cases {
+		args := []string{"--url", srv.URL, "stats", "blog"}
+		if tc.from != "" {
+			args = append(args, "--from", tc.from)
+		}
+		if tc.to != "" {
+			args = append(args, "--to", tc.to)
+		}
+		requests = 0
+		gotStart, gotEnd = "", ""
+		code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, args...)
+		if code != 0 {
+			t.Fatalf("%s: code=%d err=%s", tc.name, code, errOut)
+		}
+		if requests == 0 {
+			t.Fatalf("%s: no request reached server", tc.name)
+		}
+		if gotStart != tc.wantStart || gotEnd != tc.wantEnd {
+			t.Fatalf("%s: start=%q end=%q want %q..%q out=%s", tc.name, gotStart, gotEnd, tc.wantStart, tc.wantEnd, out)
+		}
+	}
+}
+
 func TestStatsTextStripsControlBytes(t *testing.T) {
 	const (
 		day       = "2026-11-01\x1b]0;day\x07"

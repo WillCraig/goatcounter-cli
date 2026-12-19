@@ -395,11 +395,17 @@ func validateCommand(opts options) error {
 		if opts.Top < 1 || opts.Top > 100 {
 			return usageErrf("--top must be from 1 to 100")
 		}
-		if _, err := day(opts.From, false); err != nil {
+		start, err := day(opts.From, false)
+		if err != nil {
 			return err
 		}
-		if _, err := day(opts.To, true); err != nil {
+		end, err := day(opts.To, true)
+		if err != nil {
 			return err
+		}
+		// Both values are fixed-width UTC RFC3339, so string order is date order.
+		if start != "" && end != "" && start > end {
+			return usageErrf("--from must not be after --to (inverted date range)")
 		}
 		if opts.LinkDomain != "" || opts.Out != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
 			return usageErrf("stats accepts --json, --url, --from, --to, --top, --all, --path, and --with")
