@@ -598,6 +598,9 @@ func endpointURL(base, pathQuery string) (string, error) {
 }
 
 func formatAPIError(status int, body []byte) string {
+	if status == http.StatusRequestURITooLong {
+		return "HTTP 414: request URI too long (server/proxy request-line limit)"
+	}
 	body = bytes.TrimSpace(body)
 	if len(body) == 0 {
 		return fmt.Sprintf("HTTP %d", status)
