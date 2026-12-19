@@ -191,6 +191,7 @@ type options struct {
 	Top               int
 	TopSet            bool
 	All               bool
+	Previous          bool
 	Out               string
 	Path              string
 	With              string
@@ -257,6 +258,8 @@ func parseArgs(args []string) (options, error) {
 			opts.Out, err = take()
 		case "all":
 			opts.All, err = parseBoolFlag(name, value, hasValue)
+		case "previous":
+			opts.Previous, err = parseBoolFlag(name, value, hasValue)
 		case "id":
 			var raw string
 			raw, err = take()
@@ -344,14 +347,14 @@ func validateCommand(opts options) error {
 		if len(opts.Args) != 0 {
 			return usageErrf("sites takes no arguments")
 		}
-		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
 			return usageErrf("sites accepts only --json and --url")
 		}
 	case "whoami":
 		if len(opts.Args) != 0 {
 			return usageErrf("whoami takes no arguments")
 		}
-		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Out != "" || opts.Path != "" || opts.With != "" {
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.Out != "" || opts.Path != "" || opts.With != "" {
 			return usageErrf("whoami accepts only --json and --url")
 		}
 	case "site":
@@ -369,7 +372,7 @@ func validateCommand(opts options) error {
 				return err
 			}
 		}
-		if opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
+		if opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
 			return usageErrf("site create accepts --json, --url, and --link-domain")
 		}
 	case "snippet":
@@ -379,12 +382,12 @@ func validateCommand(opts options) error {
 		if err := checkCode(opts.Args[0]); err != nil {
 			return err
 		}
-		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
 			return usageErrf("snippet accepts only --json and --url")
 		}
 	case "stats":
 		if len(opts.Args) != 1 {
-			return usageErrf("usage: gcli stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N] [--all] [--path PATH] [--with LIST]")
+			return usageErrf("usage: gcli stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N] [--all] [--path PATH] [--with LIST] [--previous]")
 		}
 		if err := checkCode(opts.Args[0]); err != nil {
 			return err
@@ -407,8 +410,11 @@ func validateCommand(opts options) error {
 		if start != "" && end != "" && start > end {
 			return usageErrf("--from must not be after --to (inverted date range)")
 		}
+		if opts.Previous && (opts.From == "" || opts.To == "") {
+			return usageErrf("--previous requires both --from and --to")
+		}
 		if opts.LinkDomain != "" || opts.Out != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
-			return usageErrf("stats accepts --json, --url, --from, --to, --top, --all, --path, and --with")
+			return usageErrf("stats accepts --json, --url, --from, --to, --top, --all, --path, --with, and --previous")
 		}
 	case "export":
 		if len(opts.Args) != 1 {
@@ -420,7 +426,7 @@ func validateCommand(opts options) error {
 		if opts.ExportIDSet && opts.StartFromHitIDSet {
 			return usageErrf("--id and --start-from-hit-id cannot be used together")
 		}
-		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Path != "" || opts.With != "" {
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.Path != "" || opts.With != "" {
 			return usageErrf("export accepts --json, --url, --out, --id, and --start-from-hit-id")
 		}
 	default:
@@ -495,6 +501,25 @@ func day(s string, endOfDay bool) (string, error) {
 		t = t.Add(23*time.Hour + 59*time.Minute + 59*time.Second)
 	}
 	return t.UTC().Format(time.RFC3339), nil
+}
+
+// previousRange returns the equal-length UTC window immediately before the
+// inclusive --from..--to window, serialized like day().
+func previousRange(from, to string) (string, string, error) {
+	fromDay, err := time.Parse("2006-01-02", from)
+	if err != nil {
+		return "", "", usageErrf("date %q must be YYYY-MM-DD", from)
+	}
+	toDay, err := time.Parse("2006-01-02", to)
+	if err != nil {
+		return "", "", usageErrf("date %q must be YYYY-MM-DD", to)
+	}
+	days := int(toDay.Sub(fromDay)/(24*time.Hour)) + 1
+	prevTo := fromDay.AddDate(0, 0, -1)
+	prevFrom := prevTo.AddDate(0, 0, -(days - 1))
+	start := prevFrom.UTC().Format(time.RFC3339)
+	end := prevTo.Add(23*time.Hour + 59*time.Minute + 59*time.Second).UTC().Format(time.RFC3339)
+	return start, end, nil
 }
 
 func cmdSites(client *api.Client, opts options, token string, stdout io.Writer) error {
@@ -654,6 +679,24 @@ func cmdStats(client *api.Client, opts options, token string, stdout io.Writer) 
 	if err != nil {
 		return err
 	}
+	var previous *statsPrevious
+	if opts.Previous {
+		prevStart, prevEnd, err := previousRange(opts.From, opts.To)
+		if err != nil {
+			return err
+		}
+		prevTotal, err := client.Total(ctx, base, token, prevStart, prevEnd, opts.Path)
+		if err != nil {
+			return err
+		}
+		previous = &statsPrevious{
+			From:        prevStart,
+			To:          prevEnd,
+			Total:       prevTotal.Total,
+			TotalEvents: prevTotal.TotalEvents,
+			TotalUTC:    prevTotal.TotalUTC,
+		}
+	}
 	hits, err := collectHits(ctx, client, base, token, start, end, opts)
 	if err != nil {
 		return err
@@ -692,6 +735,7 @@ func cmdStats(client *api.Client, opts options, token string, stdout io.Writer) 
 		Referrers:     referrers,
 		MoreReferrers: refs.More,
 		Breakdowns:    breakdowns,
+		Previous:      previous,
 	}
 	if opts.JSON {
 		return writeJSON(stdout, out)
@@ -732,6 +776,10 @@ func writeStatsText(w io.Writer, out statsOut, withPages []string, all bool) {
 		fmt.Fprintf(w, "%s .. %s\n", blank(out.From), blank(out.To))
 	}
 	fmt.Fprintf(w, "visitors: %d\nevents: %d\nutc visitors: %d\n", out.Total, out.TotalEvents, out.TotalUTC)
+	if out.Previous != nil {
+		fmt.Fprintf(w, "previous %s .. %s\n", out.Previous.From, out.Previous.To)
+		fmt.Fprintf(w, "previous visitors: %d\nprevious events: %d\nprevious utc visitors: %d\n", out.Previous.Total, out.Previous.TotalEvents, out.Previous.TotalUTC)
+	}
 	for _, d := range out.ByDay {
 		fmt.Fprintf(w, "%s  %d\n", safeText(d.Day), d.Daily)
 	}
@@ -1042,6 +1090,14 @@ type breakdown struct {
 	More bool           `json:"more"`
 }
 
+type statsPrevious struct {
+	From        string `json:"from"`
+	To          string `json:"to"`
+	Total       int    `json:"total"`
+	TotalEvents int    `json:"total_events"`
+	TotalUTC    int    `json:"total_utc"`
+}
+
 type statsOut struct {
 	Code          string               `json:"code"`
 	URL           string               `json:"url"`
@@ -1056,6 +1112,7 @@ type statsOut struct {
 	Referrers     []api.Ref            `json:"referrers"`
 	MoreReferrers bool                 `json:"more_referrers"`
 	Breakdowns    map[string]breakdown `json:"breakdowns,omitempty"`
+	Previous      *statsPrevious       `json:"previous,omitempty"`
 }
 
 func dashboardURL(apiBase, code string, cname *string) string {
@@ -1274,10 +1331,13 @@ Commands:
       an unset HOME or APPDATA, or a file readable by group or other uses
       https://<code>.goatcounter.com. A mode-0600 file still supplies url=.
 
-  stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N] [--all] [--path PATH] [--with LIST]
+  stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N] [--all] [--path PATH] [--with LIST] [--previous]
       Total visitors, the daily series, top pages, and top referrers.
       Dates are inclusive UTC days. Omitted dates use the API default
-      (about the last 7 days). --top is 1 to 100 and defaults to 10.
+      (about the last 7 days). --previous requires both --from and --to,
+      fetches one extra total for the equal-length window just before
+      --from, and prints or returns those totals as the previous window.
+      --top is 1 to 100 and defaults to 10.
       --all repeats a call until every row is collected, or 100 pages.
       It cannot be combined with --top. Hits are paged with exclude_paths.
       Breakdowns and path referrers are paged with offset. sizes is not paged.
