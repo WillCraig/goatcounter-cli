@@ -1,0 +1,25 @@
+{
+  "stats": [
+    {
+      "name": "Google",
+      "count": 21,
+      "ref_scheme": "g"
+    },
+    {
+      "name": "github.com",
+      "count": 7,
+      "ref_scheme": "h"
+    },
+    {
+      "name": "newsletter",
+      "count": 3,
+      "ref_scheme": "c"
+    },
+    {
+      "name": "Other",
+      "count": 1,
+      "ref_scheme": "o"
+    }
+  ],
+  "more": true
+}

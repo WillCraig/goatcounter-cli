@@ -1,0 +1,10 @@
+{
+  "id": 77,
+  "created_at": "2026-12-18T10:00:00Z",
+  "finished_at": "2026-12-18T10:01:00Z",
+  "format": "csv",
+  "num_rows": 12,
+  "last_hit_id": 345,
+  "site_id": 1,
+  "size": "0.1"
+}
