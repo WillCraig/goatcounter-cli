@@ -22,6 +22,7 @@ is a synthetic extra field included to show that the CLI ignores it.
 | `stats_toprefs.json` | `GET /api/v0/stats/toprefs` | `RefsPage` | `stats[]` (`name`, `count`, `ref_scheme`), `more` |
 | `stats_hits_path_refs.json` | `GET /api/v0/stats/hits/{path_id}` | `RefsPage` (mapped from `refs`) | `refs[]` (`name`, `count`, `ref_scheme`), `more` |
 | `stats_browsers.json` | `GET /api/v0/stats/{page}` | `StatPage` | `stats[]` (`id` present and absent, `name`, `count`), `more` |
+| `paths.json` | `GET /api/v0/paths` | `PathsPage` | `paths[]` (`id`, `path`, `title`, `event`), `more` |
 | `export_finished.json` | `GET /api/v0/export/{id}` | `Export` | `id`, `format`, `finished_at`, `num_rows`, `last_hit_id` |
 | `export_failed.json` | `GET /api/v0/export/{id}` | `Export` | same as above plus `error` |
 | `me.json` | `GET /api/v0/me` | outer `token` object into `TokenInfo` | `token.name`, `token.permissions`, `token.sites`; extra `user` ignored |
