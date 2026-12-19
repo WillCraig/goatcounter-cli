@@ -164,7 +164,14 @@ func Run(args []string, environ []string, stdout, stderr io.Writer) int {
 		case "whoami":
 			err = cmdWhoami(client, opts, cfg.Token, stdout)
 		case "site":
-			err = cmdSiteCreate(client, opts, cfg.Token, stdout)
+			switch opts.Args[0] {
+			case "create":
+				err = cmdSiteCreate(client, opts, cfg.Token, stdout)
+			case "get":
+				err = cmdSiteGet(client, opts, cfg.Token, stdout)
+			case "update":
+				err = cmdSiteUpdate(client, opts, cfg.Token, stdout)
+			}
 		case "stats":
 			err = cmdStats(client, opts, cfg.Token, stdout)
 		case "export":
@@ -327,6 +334,16 @@ func parsePositiveID(flag, raw string) (int64, error) {
 	return n, nil
 }
 
+func parseSiteID(raw string) (int64, error) {
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < 1 {
+		return 0, usageErrf("site id must be a positive integer")
+	}
+	return n, nil
+}
+
+const siteUsage = "usage: gcli site create <code> [--link-domain URL] | gcli site get <id> [--json] [--url URL] | gcli site update <id> --link-domain URL [--json] [--url URL]"
+
 func parseBoolFlag(name, value string, hasValue bool) (bool, error) {
 	if !hasValue {
 		return true, nil
@@ -358,22 +375,56 @@ func validateCommand(opts options) error {
 			return usageErrf("whoami accepts only --json and --url")
 		}
 	case "site":
-		if len(opts.Args) < 1 || opts.Args[0] != "create" {
-			return usageErrf("usage: gcli site create <code> [--link-domain URL]")
+		if len(opts.Args) < 1 {
+			return usageErrf("%s", siteUsage)
 		}
-		if len(opts.Args) != 2 {
-			return usageErrf("usage: gcli site create <code> [--link-domain URL]")
-		}
-		if err := checkCode(opts.Args[1]); err != nil {
-			return err
-		}
-		if opts.LinkDomain != "" {
+		switch opts.Args[0] {
+		case "create":
+			if len(opts.Args) != 2 {
+				return usageErrf("%s", siteUsage)
+			}
+			if err := checkCode(opts.Args[1]); err != nil {
+				return err
+			}
+			if opts.LinkDomain != "" {
+				if err := checkLink(opts.LinkDomain); err != nil {
+					return err
+				}
+			}
+			if opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
+				return usageErrf("site create accepts --json, --url, and --link-domain")
+			}
+		case "get":
+			if len(opts.Args) != 2 {
+				return usageErrf("%s", siteUsage)
+			}
+			if _, err := parseSiteID(opts.Args[1]); err != nil {
+				return err
+			}
+			if opts.LinkDomain != "" {
+				return usageErrf("site get does not accept --link-domain")
+			}
+			if opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
+				return usageErrf("site get accepts only --json and --url")
+			}
+		case "update":
+			if len(opts.Args) != 2 {
+				return usageErrf("%s", siteUsage)
+			}
+			if _, err := parseSiteID(opts.Args[1]); err != nil {
+				return err
+			}
+			if opts.LinkDomain == "" {
+				return usageErrf("site update requires --link-domain URL")
+			}
 			if err := checkLink(opts.LinkDomain); err != nil {
 				return err
 			}
-		}
-		if opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
-			return usageErrf("site create accepts --json, --url, and --link-domain")
+			if opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
+				return usageErrf("site update accepts --json, --url, and --link-domain")
+			}
+		default:
+			return usageErrf("unknown site subcommand %q; %s", opts.Args[0], siteUsage)
 		}
 	case "snippet":
 		if len(opts.Args) != 1 {
@@ -637,6 +688,61 @@ func cmdSiteCreate(client *api.Client, opts options, token string, stdout io.Wri
 	}
 	fmt.Fprintf(stdout, "created %s\ndashboard: %s\n", safeText(row.Code), safeText(row.Dashboard))
 	return nil
+}
+
+func cmdSiteGet(client *api.Client, opts options, token string, stdout io.Writer) error {
+	id, err := parseSiteID(opts.Args[1])
+	if err != nil {
+		return err
+	}
+	base, err := resolveBase("", opts)
+	if err != nil {
+		return err
+	}
+	site, err := client.GetSite(context.Background(), base, token, id)
+	if err != nil {
+		return err
+	}
+	row := siteDetailRowFrom(base, site)
+	if opts.JSON {
+		return writeJSON(stdout, map[string]any{"site": row})
+	}
+	writeSiteDetail(stdout, row)
+	return nil
+}
+
+func cmdSiteUpdate(client *api.Client, opts options, token string, stdout io.Writer) error {
+	id, err := parseSiteID(opts.Args[1])
+	if err != nil {
+		return err
+	}
+	base, err := resolveBase("", opts)
+	if err != nil {
+		return err
+	}
+	site, err := client.UpdateSite(context.Background(), base, token, id, opts.LinkDomain)
+	if err != nil {
+		return err
+	}
+	row := siteDetailRowFrom(base, site)
+	if opts.JSON {
+		return writeJSON(stdout, map[string]any{"site": row})
+	}
+	writeSiteDetail(stdout, row)
+	return nil
+}
+
+func writeSiteDetail(w io.Writer, row siteDetailRow) {
+	parent := "-"
+	if row.Parent != nil {
+		parent = strconv.FormatInt(*row.Parent, 10)
+	}
+	cname := "-"
+	if row.Cname != nil && *row.Cname != "" {
+		cname = safeText(*row.Cname)
+	}
+	fmt.Fprintf(w, "id: %d\ncode: %s\ndashboard: %s\nlink_domain: %s\nparent: %s\ncname: %s\nreceived_data: %t\n",
+		row.ID, safeText(row.Code), safeText(row.Dashboard), safeText(row.LinkDomain), parent, cname, row.ReceivedData)
 }
 
 func cmdSnippet(opts options, stdout io.Writer) error {
@@ -1069,6 +1175,28 @@ func siteRowFrom(base string, s api.Site) siteRow {
 	}
 }
 
+type siteDetailRow struct {
+	ID           int64   `json:"id"`
+	Parent       *int64  `json:"parent"`
+	Code         string  `json:"code"`
+	Cname        *string `json:"cname"`
+	LinkDomain   string  `json:"link_domain"`
+	ReceivedData bool    `json:"received_data"`
+	Dashboard    string  `json:"dashboard"`
+}
+
+func siteDetailRowFrom(base string, s api.Site) siteDetailRow {
+	return siteDetailRow{
+		ID:           s.ID,
+		Parent:       s.Parent,
+		Code:         s.Code,
+		Cname:        s.Cname,
+		LinkDomain:   s.LinkDomain,
+		ReceivedData: s.ReceivedData,
+		Dashboard:    dashboardURL(base, s.Code, s.Cname),
+	}
+}
+
 type statsPage struct {
 	Count  int           `json:"count"`
 	PathID int64         `json:"path_id"`
@@ -1323,6 +1451,21 @@ Commands:
       origin from --url or url=.
       --link-domain is the site you are tracking, for example https://example.com.
 
+  site get <id> [--json] [--url URL]
+      Read one site by sending GET /api/v0/sites/<id> to the configured
+      origin. Text prints id, code, dashboard, link_domain, parent, cname,
+      and received_data. JSON is {"site": {...}} with those fields.
+      parent and cname are null when the API does not set them.
+      Requires --url or url= in the config file; there is no goatcounter.com
+      fallback.
+
+  site update <id> --link-domain URL [--json] [--url URL]
+      Update one site's link_domain by sending PATCH /api/v0/sites/<id>
+      with a JSON body containing only link_domain. It never uses POST or
+      PUT, which replace the site and blank omitted fields. --link-domain
+      is required and must be an http or https URL. Output matches
+      site get. Requires --url or url= in the config file.
+
   snippet <code>
       Print the count.js script tag. No token and no network call.
       On goatcounter.com the script is loaded from gc.zgo.at.
@@ -1384,7 +1527,7 @@ skips the file. Do not put the token in arguments, URLs, or the command line.
 Host selection:
   --url, then url= in the config file, then https://<code>.goatcounter.com.
   On goatcounter.com with more than one site, leave url unset and pass --url
-  only for "sites", "site create", and "whoami". A config url is for a self-hosted origin
+  only for "sites", "site create", "site get", "site update", and "whoami". A config url is for a self-hosted origin
   or a single site you always call.
 
 Exit codes:
