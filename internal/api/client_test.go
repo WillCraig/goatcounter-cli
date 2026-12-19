@@ -410,6 +410,39 @@ func TestAPIError(t *testing.T) {
 	}
 }
 
+func TestRequestURITooLongHidesProxyBody(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		body        string
+	}{
+		{"html", "text/html", "<html><body>PROXY_HTML_MARKER request line too long</body></html>"},
+		{"json", "application/json", `{"error":"PROXY_JSON_MARKER request line too long"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				w.WriteHeader(http.StatusRequestURITooLong)
+				io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+
+			_, err := (&Client{HTTP: srv.Client()}).ListSites(context.Background(), srv.URL, "tok")
+			var se *StatusError
+			if !asStatus(err, &se) || se.Status != http.StatusRequestURITooLong {
+				t.Fatalf("err %#v", err)
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, "HTTP 414") || !strings.Contains(msg, "request URI too long") {
+				t.Fatalf("msg %q", msg)
+			}
+			if strings.Contains(msg, "PROXY_") || strings.Contains(msg, "<html") {
+				t.Fatalf("proxy body leaked into error: %q", msg)
+			}
+		})
+	}
+}
+
 func TestExportGzip(t *testing.T) {
 	const csv = "Path,Title\n/,Home\n"
 	var polls int

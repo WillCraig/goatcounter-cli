@@ -2,6 +2,9 @@ package cli
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net/http"
 
 	"github.com/WillCraig/goatcounter-cli/internal/api"
 )
@@ -32,7 +35,7 @@ func collectHits(ctx context.Context, client *api.Client, base, token, start, en
 	for page := 0; page < statsMaxPages; page++ {
 		got, err := client.Hits(ctx, base, token, start, end, limit, opts.Path, exclude)
 		if err != nil {
-			return api.HitsPage{}, err
+			return api.HitsPage{}, hitsPageError(err, len(exclude))
 		}
 		last = got
 		rows = append(rows, got.Hits...)
@@ -50,6 +53,14 @@ func collectHits(ctx context.Context, client *api.Client, base, token, start, en
 	}
 	last.Hits = rows
 	return last, nil
+}
+
+func hitsPageError(err error, excluded int) error {
+	var se *api.StatusError
+	if errors.As(err, &se) && se.Status == http.StatusRequestURITooLong {
+		return fmt.Errorf("stats --all: exclude_paths query (%d path ids) exceeded the server/proxy request-line limit (HTTP 414); use --top, a narrower date range, or raise the proxy limit", excluded)
+	}
+	return err
 }
 
 func collectRefs(ctx context.Context, client *api.Client, base, token, start, end string, opts options, pathID int64) (api.RefsPage, error) {

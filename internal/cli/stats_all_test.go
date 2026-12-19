@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -329,6 +330,90 @@ func TestStatsAllPathHitsPageUntilMoreClears(t *testing.T) {
 	pages, _ := doc["pages"].([]any)
 	if len(pages) != 2 || doc["more_pages"] != false {
 		t.Fatalf("pages %+v more_pages %+v", pages, doc["more_pages"])
+	}
+}
+
+func TestStatsAll414StopsWithActionableError(t *testing.T) {
+	const token = "gc-secret-414-token"
+	for _, body := range []struct {
+		name        string
+		contentType string
+		reply       string
+	}{
+		{"html", "text/html", `<html><body>PROXY_MARKER request line too long ` + token + `</body></html>`},
+		{"json", "application/json", `{"error":"PROXY_MARKER ` + token + `"}`},
+	} {
+		for _, asJSON := range []bool{false, true} {
+			name := body.name + "/text"
+			if asJSON {
+				name = body.name + "/json"
+			}
+			t.Run(name, func(t *testing.T) {
+				var hits, total, refs int
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					q := r.URL.Query()
+					switch r.URL.Path {
+					case "/api/v0/stats/total":
+						total++
+						ioWrite(w, `{"total":4,"total_events":0,"total_utc":4}`)
+					case "/api/v0/stats/hits":
+						hits++
+						switch q.Get("exclude_paths") {
+						case "":
+							ioWrite(w, `{"hits":[{"count":4,"path_id":1,"path":"/a"},{"count":3,"path_id":2,"path":"/b"}],"more":true}`)
+						case "1,2":
+							ioWrite(w, `{"hits":[{"count":2,"path_id":3,"path":"/c"},{"count":1,"path_id":4,"path":"/d"}],"more":true}`)
+						case "1,2,3,4":
+							w.Header().Set("Content-Type", body.contentType)
+							w.WriteHeader(http.StatusRequestURITooLong)
+							io.WriteString(w, body.reply)
+						default:
+							t.Errorf("exclude_paths %q", q.Get("exclude_paths"))
+							http.NotFound(w, r)
+						}
+					default:
+						refs++
+						t.Errorf("unexpected %s after 414", r.URL.Path)
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				args := []string{"--url", srv.URL, "stats", "blog", "--all"}
+				if asJSON {
+					args = append([]string{"--json"}, args...)
+				}
+				code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=" + token}, args...)
+				if code != exitAPI {
+					t.Fatalf("code=%d err=%s", code, errOut)
+				}
+				if strings.TrimSpace(out) != "" {
+					t.Fatalf("stdout not empty: %q", out)
+				}
+				for _, want := range []string{"HTTP 414", "exclude_paths", "request-line", "--top", "narrower date range"} {
+					if !strings.Contains(errOut, want) {
+						t.Errorf("error missing %q: %s", want, errOut)
+					}
+				}
+				for _, unwanted := range []string{"PROXY_MARKER", "<html", "<body", token} {
+					if strings.Contains(errOut, unwanted) {
+						t.Errorf("error leaked %q: %s", unwanted, errOut)
+					}
+				}
+				if hits != 3 || total != 1 || refs != 0 {
+					t.Fatalf("hits=%d total=%d refs=%d", hits, total, refs)
+				}
+				if asJSON {
+					var doc map[string]any
+					if err := json.Unmarshal([]byte(errOut), &doc); err != nil {
+						t.Fatalf("json stderr: %v\n%s", err, errOut)
+					}
+					if doc["exit_code"] != float64(exitAPI) || !strings.Contains(doc["error"].(string), "exclude_paths") {
+						t.Fatalf("doc %+v", doc)
+					}
+				}
+			})
+		}
 	}
 }
 
