@@ -292,6 +292,50 @@ func TestSitesJSON(t *testing.T) {
 	}
 }
 
+func TestSitesTextStripsControlBytes(t *testing.T) {
+	const (
+		siteCode   = "blog\x1b[2J"
+		cname      = "stats.example.com\x1b]0;PWNED\x07"
+		linkDomain = "https://example.com/\x1b[2J"
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v0/sites" {
+			t.Errorf("%s %s", r.Method, r.URL.Path)
+		}
+		ioWrite(w, `{"sites":[{"id":1,"code":"blog\u001b[2J","cname":"stats.example.com\u001b]0;PWNED\u0007","link_domain":"https://example.com/\u001b[2J"}]}`)
+	}))
+	defer srv.Close()
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "sites")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	checkNoControlBytes(t, out)
+	for _, want := range []string{"1  blog[2J  https://stats.example.com]0;PWNED  https://example.com/[2J"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing sanitized text %q:\n%s", want, out)
+		}
+	}
+
+	code, out, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--json", "--url", srv.URL, "sites")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	var doc struct {
+		Sites []struct {
+			Code       string `json:"code"`
+			LinkDomain string `json:"link_domain"`
+			Dashboard  string `json:"dashboard"`
+		} `json:"sites"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(out)
+	}
+	if len(doc.Sites) != 1 || doc.Sites[0].Code != siteCode || doc.Sites[0].LinkDomain != linkDomain || doc.Sites[0].Dashboard != "https://"+cname {
+		t.Fatalf("json was modified:\n%s", out)
+	}
+}
+
 func TestMissingToken(t *testing.T) {
 	code, _, errOut := run(t, nil, "--json", "--url", "https://blog.goatcounter.com", "sites")
 	if code != exitAuth {
@@ -359,6 +403,48 @@ func TestSiteCreate(t *testing.T) {
 	}
 	if !strings.Contains(out, `"dashboard": "`+srv.URL+`"`) {
 		t.Fatalf("out %s", out)
+	}
+}
+
+func TestSiteCreateTextStripsControlBytes(t *testing.T) {
+	const (
+		apiCode = "blog\x1b[2J"
+		cname   = "stats.example.com\x1b]0;PWNED\x07"
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut || r.URL.Path != "/api/v0/sites" {
+			t.Errorf("%s %s", r.Method, r.URL.Path)
+		}
+		ioWrite(w, `{"id":4,"code":"blog\u001b[2J","cname":"stats.example.com\u001b]0;PWNED\u0007","link_domain":"https://example.com"}`)
+	}))
+	defer srv.Close()
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "site", "create", "blog")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	checkNoControlBytes(t, out)
+	for _, want := range []string{"created blog[2J", "dashboard: https://stats.example.com]0;PWNED"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing sanitized text %q:\n%s", want, out)
+		}
+	}
+
+	code, out, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--json", "--url", srv.URL, "site", "create", "blog")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	var doc struct {
+		Site struct {
+			Code      string `json:"code"`
+			Dashboard string `json:"dashboard"`
+		} `json:"site"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(out)
+	}
+	if doc.Site.Code != apiCode || doc.Site.Dashboard != "https://"+cname {
+		t.Fatalf("json was modified:\n%s", out)
 	}
 }
 
@@ -1506,6 +1592,38 @@ func TestWhoami(t *testing.T) {
 	}
 }
 
+func TestWhoamiTextStripsControlBytes(t *testing.T) {
+	const name = "ci\x1b[2J\x1b]0;PWNED\x07"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v0/me" {
+			t.Errorf("%s %s", r.Method, r.URL.Path)
+		}
+		ioWrite(w, `{"user":{"id":7},"token":{"name":"ci\u001b[2J\u001b]0;PWNED\u0007","permissions":2,"sites":[4]}}`)
+	}))
+	defer srv.Close()
+
+	code, out, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--url", srv.URL, "whoami")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	checkNoControlBytes(t, out)
+	if !strings.Contains(out, "name: ci[2J]0;PWNED\n") {
+		t.Fatalf("missing sanitized name:\n%s", out)
+	}
+
+	code, out, errOut = run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "--json", "--url", srv.URL, "whoami")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(out)
+	}
+	if doc["name"] != name {
+		t.Fatalf("json was modified:\n%s", out)
+	}
+}
+
 func TestWhoamiAuthAndOrigin(t *testing.T) {
 	code, _, errOut := run(t, []string{"GOATCOUNTER_TOKEN=tok"}, "whoami")
 	if code != exitUsage || !strings.Contains(errOut, "--url") {
@@ -1653,6 +1771,16 @@ func hasKey(environ []string, key string) bool {
 
 func ioWrite(w http.ResponseWriter, s string) {
 	_, _ = w.Write([]byte(s))
+}
+
+func checkNoControlBytes(t *testing.T, out string) {
+	t.Helper()
+	for i := 0; i < len(out); i++ {
+		b := out[i]
+		if (b < 0x20 && b != '\n') || b == 0x7F || (b >= 0x80 && b <= 0x9F) {
+			t.Fatalf("control byte %#x in stdout:\n%q", b, out)
+		}
+	}
 }
 
 const timeSecond = 1_000_000_000
