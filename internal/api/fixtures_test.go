@@ -213,11 +213,11 @@ func TestFixturesDecode(t *testing.T) {
 					t.Fatalf("sites: %+v", got.Sites)
 				}
 				first := got.Sites[0]
-				if first.ID != 1 || first.Parent != nil || first.Code != "fixture-site" || first.Cname != nil || first.LinkDomain != "https://fixture.example" {
+				if first.ID != 1 || first.Parent != nil || first.Code != "fixture-site" || first.Cname != nil || first.LinkDomain != "https://fixture.example" || !first.ReceivedData {
 					t.Fatalf("first site: %+v", first)
 				}
 				second := got.Sites[1]
-				if second.ID != 2 || second.Parent == nil || *second.Parent != 1 || second.Code != "fixture-blog" || second.LinkDomain != "https://blog.fixture.example" {
+				if second.ID != 2 || second.Parent == nil || *second.Parent != 1 || second.Code != "fixture-blog" || second.LinkDomain != "https://blog.fixture.example" || second.ReceivedData {
 					t.Fatalf("second site: %+v", second)
 				}
 				if second.Cname == nil || *second.Cname != "stats.fixture.example" {

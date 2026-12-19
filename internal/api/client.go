@@ -47,11 +47,12 @@ func (e *StatusError) Error() string {
 
 // Site is the subset of goatcounter.Site this CLI uses.
 type Site struct {
-	ID         int64   `json:"id"`
-	Parent     *int64  `json:"parent"`
-	Code       string  `json:"code"`
-	Cname      *string `json:"cname"`
-	LinkDomain string  `json:"link_domain"`
+	ID           int64   `json:"id"`
+	Parent       *int64  `json:"parent"`
+	Code         string  `json:"code"`
+	Cname        *string `json:"cname"`
+	LinkDomain   string  `json:"link_domain"`
+	ReceivedData bool    `json:"received_data"`
 }
 
 // DayStat is one element of the stats array on totals and hits.
@@ -200,6 +201,31 @@ func (c *Client) CreateSite(ctx context.Context, base, token, code, linkDomain s
 	}
 	var site Site
 	if err := c.sendJSON(ctx, http.MethodPut, base, token, "/api/v0/sites", nil, body, &site, http.StatusOK); err != nil {
+		return Site{}, err
+	}
+	return site, nil
+}
+
+// GetSite calls GET /api/v0/sites/{id}.
+func (c *Client) GetSite(ctx context.Context, base, token string, id int64) (Site, error) {
+	var site Site
+	path := "/api/v0/sites/" + strconv.FormatInt(id, 10)
+	if err := c.getJSON(ctx, base, token, path, nil, &site); err != nil {
+		return Site{}, err
+	}
+	return site, nil
+}
+
+// UpdateSite calls PATCH /api/v0/sites/{id} with only link_domain set.
+// PATCH updates just the fields sent; it never replaces the site with
+// POST or PUT, which would blank omitted fields.
+func (c *Client) UpdateSite(ctx context.Context, base, token string, id int64, linkDomain string) (Site, error) {
+	body := struct {
+		LinkDomain string `json:"link_domain"`
+	}{LinkDomain: linkDomain}
+	var site Site
+	path := "/api/v0/sites/" + strconv.FormatInt(id, 10)
+	if err := c.sendJSON(ctx, http.MethodPatch, base, token, path, nil, body, &site, http.StatusOK); err != nil {
 		return Site{}, err
 	}
 	return site, nil

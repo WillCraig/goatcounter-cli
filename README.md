@@ -1,6 +1,6 @@
 # gcli
 
-`gcli` is a small, dependency-free Go client for the [GoatCounter API](https://www.goatcounter.com/help/api). It lists and creates sites, prints the tracking snippet, reads visitor totals, and downloads a CSV export.
+`gcli` is a small, dependency-free Go client for the [GoatCounter API](https://www.goatcounter.com/help/api). It lists, creates, reads, and updates sites, prints the tracking snippet, reads visitor totals, and downloads a CSV export.
 
 The binary is static (`CGO_ENABLED=0`). It uses only the Go standard library.
 
@@ -82,9 +82,11 @@ Host selection:
 2. `url=` in the config file
 3. `https://<code>.goatcounter.com` for commands that take a site code
 
-`sites`, `whoami`, and `site create` have no code of their own. Point them at an existing site (`--url https://yoursite.goatcounter.com`) or at the self-hosted origin. The API is served by a site, not by `https://goatcounter.com`.
+`sites`, `whoami`, `site create`, `site get`, and `site update` have no code of their own. Point them at an existing site (`--url https://yoursite.goatcounter.com`) or at the self-hosted origin. The API is served by a site, not by `https://goatcounter.com`.
 
 `whoami` calls `GET /api/v0/me` and prints the token name, the site ids on that token, and its permissions (`count`, `export`, `site-read`, `site-create`, `site-update`, `stats`, then any other set bit as an integer). The account email and the rest of the user object are left out. 401 and 403 exit 3.
+
+`site get <id>` calls `GET /api/v0/sites/{id}` and prints `id`, `code`, `dashboard`, `link_domain`, `parent`, `cname`, and `received_data`. JSON is `{"site": {...}}` with those fields; `parent` and `cname` are null when the API does not set them. A non-positive or non-integer `<id>` is a usage error (exit 2) before any request. `site update <id> --link-domain URL` calls `PATCH /api/v0/sites/{id}` with a JSON body containing only `link_domain`; it never uses `POST` or `PUT`, which replace the site and blank omitted fields. `--link-domain` is required and must be an `http` or `https` URL with a host; missing or invalid values are a usage error (exit 2) before any request. Both commands use the configured origin (`--url`, then `url=` in the config file; there is no goatcounter.com fallback), inherit the redirect, 429, and token-redaction behavior of the API client, and exit 3 on 401 or 403.
 
 ## Usage
 
@@ -96,6 +98,8 @@ gcli [--json] [--url URL] <command>
 gcli --url https://yoursite.goatcounter.com sites
 gcli --url https://yoursite.goatcounter.com whoami
 gcli --url https://yoursite.goatcounter.com site create myblog --link-domain https://example.com
+gcli --url https://yoursite.goatcounter.com site get 2
+gcli --url https://yoursite.goatcounter.com site update 2 --link-domain https://example.com
 gcli snippet myblog
 gcli stats myblog --from 2026-11-01 --to 2026-11-07 --top 10
 gcli stats myblog --from 2026-11-08 --to 2026-11-14 --previous

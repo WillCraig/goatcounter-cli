@@ -25,7 +25,7 @@ is a synthetic extra field included to show that the CLI ignores it.
 | `export_finished.json` | `GET /api/v0/export/{id}` | `Export` | `id`, `format`, `finished_at`, `num_rows`, `last_hit_id` |
 | `export_failed.json` | `GET /api/v0/export/{id}` | `Export` | same as above plus `error` |
 | `me.json` | `GET /api/v0/me` | outer `token` object into `TokenInfo` | `token.name`, `token.permissions`, `token.sites`; extra `user` ignored |
-| `sites.json` | `GET /api/v0/sites` | outer `sites` array into `[]Site` | `id`, `parent`, `code`, `cname`, `link_domain` |
+| `sites.json` | `GET /api/v0/sites` | outer `sites` array into `[]Site` | `id`, `parent`, `code`, `cname`, `link_domain`, `received_data` |
 
 ## Limits
 
