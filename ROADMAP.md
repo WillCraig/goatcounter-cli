@@ -26,7 +26,7 @@ Global flags are `--json`, `--url`, `--help`, and `--version`. Flags may appear 
 | `stats <code> [--from] [--to] [--top N] [--all] [--path P] [--with LIST]` | Three calls, in order, and nothing is written to stdout until all succeed: `GET /api/v0/stats/total`, `GET /api/v0/stats/hits`, `GET /api/v0/stats/toprefs` (or `GET /api/v0/stats/hits/{path_id}` when `--path` is set). |
 | `export <code> [--out FILE] [--id N] [--start-from-hit-id N]` | `POST /api/v0/export` with `{"format":"csv"}` (plus `start_from_hit_id` when asked), poll `GET /api/v0/export/{id}` until `finished_at` is set, then `GET /api/v0/export/{id}/download`. `--id` resumes without a POST. Gzip bodies are decompressed. |
 
-`stats` sends `start` and `end` as RFC3339. `--from` is `00:00:00Z` on that day. `--to` is `23:59:59Z` on that day. Omitted dates omit the query parameter, and GoatCounter then uses its own default of about the last 7 days. `--top` is sent as `limit`, defaults to 10, and must be 1–100.
+`stats` sends `start` and `end` as RFC3339. `--from` is `00:00:00Z` on that day. `--to` is `23:59:59Z` on that day. Omitted dates omit the query parameter, and GoatCounter then uses its own default of about the last 7 days. If both dates are set, `--from` after `--to` is a usage error (exit 2) before any request; equal dates are one valid UTC day. `--top` is sent as `limit`, defaults to 10, and must be 1–100.
 
 Text stats print the site code, the origin, the date range when one was set, `visitors:` (`total`), `events:` (`total_events`), `utc visitors:` (`total_utc`, GoatCounter's denominator for the browser and system tables), one `day  daily` line per day from the API series, pages (`count`, path, title, and `(event)` when `event` is true), referrer names with `ref_scheme` when the API sends it, and a section per `--with` page. Breakdown rows print `count`, then `name` or `id` when `name` is empty, then an integer percentage of `total_utc` when that is non-zero. `more` prints `more pages exist; raise --top`, the same line for referrers, or `more <page> exist; raise --top`, and all of those are suppressed by `--all`. JSON also includes `by_day` on the document and on each page, `max` on each page, `path_id`, `more_pages`, `more_referrers`, and `breakdowns` keyed by page name with `{"rows":[{id,name,count}],"more":bool}`. `id` is omitted when the payload has none. `hourly`, `weekly`, and `monthly` stay in JSON only.
 
@@ -100,8 +100,6 @@ These are worth doing after Next. They are still one client, still the standard 
 **Refuse a world-readable config file on Windows.** The Unix mode check has no Windows equivalent today. Refuse an ACL that lets other users read the file, analogous to the `0600` rule.
 
 **Shell completion.** `gcli completion bash|zsh|fish|powershell` writes a completion script to stdout, generated from the command list in the binary.
-
-**Fail fast on an empty or inverted range.** `--from` after `--to` is currently sent as-is and returns whatever the API decides. Reject it as a usage error so a transposed range does not look like a site with no traffic.
 
 ## Boundaries
 
