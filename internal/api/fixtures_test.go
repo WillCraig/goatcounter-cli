@@ -137,6 +137,21 @@ func TestFixturesDecode(t *testing.T) {
 			},
 		},
 		{
+			name: "paths page",
+			file: "paths.json",
+			check: func(t *testing.T, raw []byte) {
+				var got PathsPage
+				unmarshalFixture(t, raw, &got)
+				want := []Path{
+					{ID: 101, Path: "/docs/start", Title: "Getting started", Event: false},
+					{ID: 102, Path: "/signup", Title: "", Event: true},
+				}
+				if !got.More || !reflect.DeepEqual(got.Paths, want) {
+					t.Fatalf("paths page: %+v", got)
+				}
+			},
+		},
+		{
 			name: "export finished",
 			file: "export_finished.json",
 			check: func(t *testing.T, raw []byte) {

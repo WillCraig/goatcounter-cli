@@ -55,6 +55,20 @@ type Site struct {
 	ReceivedData bool    `json:"received_data"`
 }
 
+// Path is one row from GET /api/v0/paths.
+type Path struct {
+	ID    int64  `json:"id"`
+	Path  string `json:"path"`
+	Title string `json:"title"`
+	Event bool   `json:"event"`
+}
+
+// PathsPage is the /api/v0/paths payload the CLI keeps.
+type PathsPage struct {
+	Paths []Path `json:"paths"`
+	More  bool   `json:"more"`
+}
+
 // DayStat is one element of the stats array on totals and hits.
 // Day is kept exactly as the API sent it.
 type DayStat struct {
@@ -169,6 +183,26 @@ func (c *Client) ListSites(ctx context.Context, base, token string) ([]Site, err
 		out.Sites = []Site{}
 	}
 	return out.Sites, nil
+}
+
+// Paths calls GET /api/v0/paths. limit is sent when positive and after is
+// sent only when positive, so the first page omits after.
+func (c *Client) Paths(ctx context.Context, base, token string, limit int, after int64) (PathsPage, error) {
+	q := url.Values{}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	if after > 0 {
+		q.Set("after", strconv.FormatInt(after, 10))
+	}
+	var out PathsPage
+	if err := c.getJSON(ctx, base, token, "/api/v0/paths", q, &out); err != nil {
+		return PathsPage{}, err
+	}
+	if out.Paths == nil {
+		out.Paths = []Path{}
+	}
+	return out, nil
 }
 
 // TokenInfo is the API token returned by GET /api/v0/me.

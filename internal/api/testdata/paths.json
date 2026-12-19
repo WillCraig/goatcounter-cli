@@ -1,0 +1,17 @@
+{
+  "paths": [
+    {
+      "id": 101,
+      "path": "/docs/start",
+      "title": "Getting started",
+      "event": false
+    },
+    {
+      "id": 102,
+      "path": "/signup",
+      "title": "",
+      "event": true
+    }
+  ],
+  "more": true
+}

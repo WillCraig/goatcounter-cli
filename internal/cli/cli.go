@@ -149,7 +149,7 @@ func Run(args []string, environ []string, stdout, stderr io.Writer) int {
 	opts.ConfigURL = cfg.URL
 
 	switch opts.Command {
-	case "sites", "site", "stats", "export", "whoami":
+	case "sites", "site", "paths", "stats", "export", "whoami":
 		if cfg.Token == "" {
 			err = authErrf("no API token; set GOATCOUNTER_TOKEN or token= in %s (mode 0600)", cfg.Path)
 			break
@@ -172,6 +172,8 @@ func Run(args []string, environ []string, stdout, stderr io.Writer) int {
 			case "update":
 				err = cmdSiteUpdate(client, opts, cfg.Token, stdout)
 			}
+		case "paths":
+			err = cmdPaths(client, opts, cfg.Token, stdout)
 		case "stats":
 			err = cmdStats(client, opts, cfg.Token, stdout)
 		case "export":
@@ -199,6 +201,8 @@ type options struct {
 	TopSet            bool
 	All               bool
 	Previous          bool
+	After             int64
+	AfterSet          bool
 	Out               string
 	Path              string
 	With              string
@@ -261,6 +265,14 @@ func parseArgs(args []string) (options, error) {
 				return opts, usageErrf("--top must be a number")
 			}
 			opts.TopSet = true
+		case "after":
+			var raw string
+			raw, err = take()
+			if err != nil {
+				return opts, err
+			}
+			opts.After, err = parsePositiveID("after", raw)
+			opts.AfterSet = err == nil
 		case "out":
 			opts.Out, err = take()
 		case "all":
@@ -364,14 +376,14 @@ func validateCommand(opts options) error {
 		if len(opts.Args) != 0 {
 			return usageErrf("sites takes no arguments")
 		}
-		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.AfterSet || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
 			return usageErrf("sites accepts only --json and --url")
 		}
 	case "whoami":
 		if len(opts.Args) != 0 {
 			return usageErrf("whoami takes no arguments")
 		}
-		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.Out != "" || opts.Path != "" || opts.With != "" {
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.AfterSet || opts.Out != "" || opts.Path != "" || opts.With != "" {
 			return usageErrf("whoami accepts only --json and --url")
 		}
 	case "site":
@@ -391,7 +403,7 @@ func validateCommand(opts options) error {
 					return err
 				}
 			}
-			if opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
+			if opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.AfterSet || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
 				return usageErrf("site create accepts --json, --url, and --link-domain")
 			}
 		case "get":
@@ -404,7 +416,7 @@ func validateCommand(opts options) error {
 			if opts.LinkDomain != "" {
 				return usageErrf("site get does not accept --link-domain")
 			}
-			if opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
+			if opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.AfterSet || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
 				return usageErrf("site get accepts only --json and --url")
 			}
 		case "update":
@@ -420,7 +432,7 @@ func validateCommand(opts options) error {
 			if err := checkLink(opts.LinkDomain); err != nil {
 				return err
 			}
-			if opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
+			if opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.AfterSet || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
 				return usageErrf("site update accepts --json, --url, and --link-domain")
 			}
 		default:
@@ -433,8 +445,18 @@ func validateCommand(opts options) error {
 		if err := checkCode(opts.Args[0]); err != nil {
 			return err
 		}
-		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.AfterSet || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
 			return usageErrf("snippet accepts only --json and --url")
+		}
+	case "paths":
+		if len(opts.Args) != 1 {
+			return usageErrf("usage: gcli paths <code> [--after ID] [--json] [--url URL]")
+		}
+		if err := checkCode(opts.Args[0]); err != nil {
+			return err
+		}
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.Out != "" || opts.Path != "" || opts.With != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
+			return usageErrf("paths accepts --json, --url, and --after")
 		}
 	case "stats":
 		if len(opts.Args) != 1 {
@@ -464,7 +486,7 @@ func validateCommand(opts options) error {
 		if opts.Previous && (opts.From == "" || opts.To == "") {
 			return usageErrf("--previous requires both --from and --to")
 		}
-		if opts.LinkDomain != "" || opts.Out != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
+		if opts.LinkDomain != "" || opts.AfterSet || opts.Out != "" || opts.ExportIDSet || opts.StartFromHitIDSet {
 			return usageErrf("stats accepts --json, --url, --from, --to, --top, --all, --path, --with, and --previous")
 		}
 	case "export":
@@ -477,7 +499,7 @@ func validateCommand(opts options) error {
 		if opts.ExportIDSet && opts.StartFromHitIDSet {
 			return usageErrf("--id and --start-from-hit-id cannot be used together")
 		}
-		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.Path != "" || opts.With != "" {
+		if opts.LinkDomain != "" || opts.From != "" || opts.To != "" || opts.TopSet || opts.All || opts.Previous || opts.AfterSet || opts.Path != "" || opts.With != "" {
 			return usageErrf("export accepts --json, --url, --out, --id, and --start-from-hit-id")
 		}
 	default:
@@ -763,6 +785,58 @@ func cmdSnippet(opts options, stdout io.Writer) error {
 		})
 	}
 	fmt.Fprintln(stdout, script)
+	return nil
+}
+
+const pathsLimit = 200
+
+type pathsOut struct {
+	Paths []api.Path `json:"paths"`
+	More  bool       `json:"more"`
+}
+
+func cmdPaths(client *api.Client, opts options, token string, stdout io.Writer) error {
+	code := opts.Args[0]
+	base, err := resolveBase(code, opts)
+	if err != nil {
+		return err
+	}
+	rows := []api.Path{}
+	more := false
+	after := opts.After
+	ctx := context.Background()
+	for page := 0; page < statsMaxPages; page++ {
+		got, err := client.Paths(ctx, base, token, pathsLimit, after)
+		if err != nil {
+			return err
+		}
+		rows = append(rows, got.Paths...)
+		if !got.More || len(got.Paths) == 0 {
+			break
+		}
+		if page == statsMaxPages-1 {
+			more = true
+			break
+		}
+		after = got.Paths[len(got.Paths)-1].ID
+	}
+	if opts.JSON {
+		return writeJSON(stdout, pathsOut{Paths: rows, More: more})
+	}
+	if len(rows) == 0 {
+		fmt.Fprintln(stdout, "no paths")
+		return nil
+	}
+	for _, p := range rows {
+		label := safeText(p.Path)
+		if p.Title != "" {
+			label += "  " + safeText(p.Title)
+		}
+		if p.Event {
+			label += "  (event)"
+		}
+		fmt.Fprintf(stdout, "%d  %s\n", p.ID, label)
+	}
 	return nil
 }
 
@@ -1384,7 +1458,7 @@ func redact(msg, token string) string {
 // valueFlags are flags that consume the next argument.
 var valueFlags = map[string]bool{
 	"url": true, "link-domain": true, "from": true, "to": true, "top": true, "out": true, "path": true, "with": true,
-	"id": true, "start-from-hit-id": true,
+	"id": true, "start-from-hit-id": true, "after": true,
 }
 
 // splitFlags pulls flags out from anywhere on the command line so
@@ -1473,6 +1547,16 @@ Commands:
       --url does not read the config file. Without --url, a missing file,
       an unset HOME or APPDATA, or a file readable by group or other uses
       https://<code>.goatcounter.com. A mode-0600 file still supplies url=.
+
+  paths <code> [--after ID] [--json] [--url URL]
+      List paths from GET /api/v0/paths, one page at a time.
+      Each call uses limit 200; --after starts at a positive path id and is
+      omitted on the first call without it. While the API returns more, the
+      next call sends after set to the last returned path id, up to 100
+      requests. A page with no rows stops. Text prints id, path, title when
+      non-empty, and (event) for events, or "no paths" when empty. JSON is
+      {"paths":[{"id":...,"path":...,"title":...,"event":...}],"more":bool};
+      more is true only when the 100-request cap left rows unread.
 
   stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N] [--all] [--path PATH] [--with LIST] [--previous]
       Total visitors, the daily series, top pages, and top referrers.
