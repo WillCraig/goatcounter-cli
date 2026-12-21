@@ -10,20 +10,22 @@ The binary is static (`CGO_ENABLED=0`). It uses only the Go standard library.
 
 Download the archive for your OS and architecture from [GitHub Releases](https://github.com/WillCraig/goatcounter-cli/releases) (`darwin`, `linux`, or `windows`; `amd64` or `arm64`). macOS and Linux archives are `.tar.gz`. Windows archives are `.zip`. Put `gcli` (or `gcli.exe`) on your `PATH`.
 
-A release is published when a `v*` tag is pushed. This repository does not ship binaries until that tag exists.
+Releases are published by manually dispatching the release workflow with a `v*` tag (see [Releasing](#releasing)); pushing a tag alone does not publish anything. This repository does not ship binaries until the first release is dispatched.
 
 ### Homebrew
 
-After the first release publishes the formula to `WillCraig/homebrew-tap`:
+Once the maintainer has made `WillCraig/homebrew-tap` public and published a release with `HOMEBREW_TAP_TOKEN` set (see [Releasing](#releasing)), the formula is published there:
 
 ```sh
 brew tap WillCraig/homebrew-tap
 brew install gcli
 ```
 
+Until those maintainer steps are done, `brew install gcli` will not work; use the GitHub release, the shell script below, or `go install`.
+
 ### Scoop
 
-The Scoop manifest is published to the `bucket/` directory of the same tap:
+Once the same steps are done, the Scoop manifest is published to the `bucket/` directory of the same tap:
 
 ```powershell
 scoop bucket add WillCraig https://github.com/WillCraig/homebrew-tap
@@ -146,4 +148,17 @@ go test ./...
 
 Tests use `net/http/httptest`. They do not call goatcounter.com.
 
-CI runs `go vet` and `go test` on `ubuntu-latest` and `windows-latest`. The release workflow runs on `ubuntu-latest` for tags matching `v*` and publishes archives with [GoReleaser](.goreleaser.yaml). Publishing the Homebrew formula and Scoop manifest needs a `WillCraig/homebrew-tap` repository and a token that can push to it. The default `GITHUB_TOKEN` can publish the GitHub release for this repository only.
+CI runs `go vet` and `go test` on `ubuntu-latest`, `windows-latest`, and `macos-latest`. The release workflow runs on `ubuntu-latest` when manually dispatched with a `v*` tag and publishes archives and `checksums.txt` with [GoReleaser](.goreleaser.yaml). When the `HOMEBREW_TAP_TOKEN` secret is set it also publishes the Homebrew formula and Scoop manifest to `WillCraig/homebrew-tap`; when the secret is absent it skips those two cleanly and the release still succeeds. The default `GITHUB_TOKEN` can publish the GitHub release for this repository only — it cannot push to the tap.
+
+## Releasing
+
+Publishing a release is manual: dispatch `.github/workflows/release.yml` with the `v*` tag to release. CI creates per-commit tags on `main` automatically, but a pushed tag never publishes a release by itself. The workflow verifies the computed version matches the tag, builds all six OS/arch archives plus `checksums.txt`, publishes the GitHub release, and then a smoke job runs `./install.sh` from that tag on `ubuntu-latest` and `macos-latest` and checks the installed binary's `--version` against the tag.
+
+Publishing the Homebrew formula and Scoop manifest to `WillCraig/homebrew-tap` needs these one-time maintainer steps, which only the maintainer can do:
+
+1. Create a fine-grained personal access token with **Contents: read/write**, scoped to the `WillCraig/homebrew-tap` repository only.
+2. Add it to this repository as the Actions secret `HOMEBREW_TAP_TOKEN` (Settings → Secrets and variables → Actions). The release workflow passes it to GoReleaser as the `HOMEBREW_TAP_TOKEN` env var, and `.goreleaser.yaml` uses it as the `token` for both tap repositories.
+3. Make `WillCraig/homebrew-tap` public before advertising `brew`/`scoop` installs. It is currently private and contains only an unrelated cask under `Casks/` plus a README — there is no `Formula/` or `bucket/` yet; the first release published with the token creates them.
+4. Dispatch the release workflow with the latest `v*` tag.
+
+Until step 2 is done, a dispatched release still succeeds with the archives and `checksums.txt` (which is what `install.sh` needs), but GoReleaser skips the formula and manifest publishing — look for the `brew.skip_upload` / `scoop.skip_upload` lines, and the workflow's notice, in the logs.
