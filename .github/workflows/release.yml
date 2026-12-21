@@ -45,6 +45,21 @@ jobs:
             echo "Computed version ${VERSION} does not match tag ${{ inputs.tag }}" >&2
             exit 1
           fi
+      # GITHUB_TOKEN is scoped to this repository only and cannot push to
+      # WillCraig/homebrew-tap. HOMEBREW_TAP_TOKEN (maintainer PAT, see
+      # README "Releasing") is passed through so GoReleaser can publish the
+      # Homebrew formula and Scoop manifest there. When the secret is not
+      # set, .goreleaser.yaml skips that publishing (skip_upload) and the
+      # GitHub release archives + checksums.txt still succeed.
+      - name: Note tap publishing
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is not set; publishing the GitHub release archives and checksums.txt only, and skipping the Homebrew formula and Scoop manifest. See README Releasing."
+          else
+            echo "HOMEBREW_TAP_TOKEN is set; also publishing the Homebrew formula and Scoop manifest to WillCraig/homebrew-tap."
+          fi
       - uses: goreleaser/goreleaser-action@v6
         with:
           distribution: goreleaser
@@ -52,4 +67,36 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           GORELEASER_CURRENT_TAG: ${{ inputs.tag }}
+
+  smoke:
+    name: smoke install.sh (${{ matrix.os }})
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      # Check out the released tag so ./install.sh is the script at that
+      # tag, not whatever is on main, and install the just-published
+      # release assets into a temp dir.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Install from the release with install.sh and check --version
+        env:
+          GCLI_VERSION: ${{ inputs.tag }}
+          GCLI_INSTALL_DIR: ${{ runner.temp }}/gcli-install
+        run: |
+          ./install.sh
+          EXPECTED="${GCLI_VERSION#v}"
+          PRINTED="$("$GCLI_INSTALL_DIR/gcli" --version)"
+          if [ "$PRINTED" != "$EXPECTED" ]; then
+            echo "installed gcli --version printed '${PRINTED}', expected '${EXPECTED}' (tag ${GCLI_VERSION})" >&2
+            exit 1
+          fi
+          echo "install.sh smoke OK: gcli --version printed ${PRINTED}"
