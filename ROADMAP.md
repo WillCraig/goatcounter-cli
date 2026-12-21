@@ -1,6 +1,6 @@
 # Roadmap
 
-`gcli` is a dependency-free client for the GoatCounter API. It lists and creates sites, prints the tracking snippet, identifies the token, reads visitor totals with per-day series and breakdowns, and downloads a resumable CSV export. Release builds set `CGO_ENABLED=0`. The module (`github.com/WillCraig/goatcounter-cli`, Go 1.22) imports only the standard library.
+`gcli` is a dependency-free client for the GoatCounter API. It lists and creates sites, prints the tracking snippet, identifies the token, reads visitor totals with per-day series and breakdowns, and downloads a resumable CSV export. Release builds set `CGO_ENABLED=0`. The module (`github.com/WillCraig/goatcounter-cli`, Go 1.24) imports only the standard library.
 
 This plan keeps that shape. Shipped means the behavior in this repository today. Blockers are the gaps between what the README promises and what exists. Next is the ranked build order. Later is real follow-on work. Boundaries are the decisions that keep the tool small.
 
