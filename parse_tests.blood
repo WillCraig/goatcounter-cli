@@ -1,0 +1,150 @@
+namespace gcli
+
+test "help and version" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        assert run(["--help"]) == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Exit codes:")
+        assert out.contains("GOATCOUNTER_TOKEN")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["help"]) == 0u8
+        let out2: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out2.contains("site create")
+        assert out2.contains("On a self-hosted instance")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["--version"]) == 0u8
+        let ver: str = std.sys.Stdio.Capture.stdout_text()?
+        assert ver == "${version_string()}\n"
+    }
+}
+
+test "missing command and unknown command" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        assert run([]) == 2u8
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("missing command")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["nope"]) == 2u8
+        let err2: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err2.contains("unknown command")
+    }
+}
+
+test "token flag is rejected" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--token", "abc", "sites"]) == 2u8
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("unknown flag --token")
+    }
+}
+
+test "snippet default and self-hosted" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        assert run(["snippet", "blog"]) == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("data-goatcounter=\"https://blog.goatcounter.com/count\"")
+        assert out.contains("src=\"//gc.zgo.at/count.js\"")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["--json", "--url", "https://stats.example.com", "snippet", "blog"]) == 0u8
+        let doc: str = std.sys.Stdio.Capture.stdout_text()?
+        assert doc.contains("\"count_url\": \"https://stats.example.com/count\"")
+        assert doc.contains("https://stats.example.com/count.js")
+        assert !doc.contains("gc.zgo.at")
+    }
+}
+
+test "snippet rejects invalid host and escapes attributes" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        assert run(["--url", "https://x.com\"onload=alert(1)", "snippet", "blog"]) == 2u8
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("invalid host")
+        std.sys.Stdio.Capture.clear_stderr()
+        let (script, _url): (str, str) = snippet_for("https://stats.example.com/?x=\"<&")?
+        assert !script.contains("\"<&")
+        assert script.contains("&#34;&lt;&amp;")
+    }
+}
+
+test "normalize_base cases" {
+    assert normalize_base("https://stats.example.com/api/v0/")? == "https://stats.example.com"
+    assert normalize_base("stats.example.com")? == "https://stats.example.com"
+    assert normalize_base("https://stats.example.com/")? == "https://stats.example.com"
+    let bad: Result<(), Fault> = try { let _ = normalize_base("https://stats.example.com/extra")?; .Ok(()) } catch { e => .Err(e) }
+    assert bad is .Err(Fault.Usage { msg: _ })
+    let cred: Result<(), Fault> = try { let _ = normalize_base("https://user:secret@stats.example.com")?; .Ok(()) } catch { e => .Err(e) }
+    assert cred is .Err(Fault.Usage { msg: _ })
+}
+
+test "date helpers and previous range" {
+    assert day("2026-12-31", false)? == "2026-12-31T00:00:00Z"
+    assert day("2026-12-31", true)? == "2026-12-31T23:59:59Z"
+    let (a, b): (str, str) = previous_range("2026-11-08", "2026-11-14")?
+    assert a == "2026-11-01T00:00:00Z"
+    assert b == "2026-11-07T23:59:59Z"
+    let (c, d): (str, str) = previous_range("2026-01-01", "2026-01-01")?
+    assert c == "2025-12-31T00:00:00Z"
+    assert d == "2025-12-31T23:59:59Z"
+}
+
+test "usage validation boundaries" {
+    let opts = Options { top: 10i64 }
+    assert parse_into(["stats", "blog", "--top", "0"], mut opts) is .Some(Fault.Usage { .. })
+    let opts2 = Options { top: 10i64 }
+    assert parse_into(["stats", "blog", "--all", "--top", "3"], mut opts2) is .Some(Fault.Usage { .. })
+    let opts3 = Options { top: 10i64 }
+    assert parse_into(["stats", "blog", "--from", "2026-12-10", "--to", "2026-12-01"], mut opts3) is .Some(Fault.Usage { .. })
+    let opts4 = Options { top: 10i64 }
+    assert parse_into(["stats", "blog", "--previous"], mut opts4) is .Some(Fault.Usage { .. })
+    let opts5 = Options { top: 10i64 }
+    assert parse_into(["sites", "--with", "browsers", "--url", "https://blog.goatcounter.com"], mut opts5) is .Some(Fault.Usage { .. })
+    let opts6 = Options { top: 10i64 }
+    assert parse_into(["stats", "blog", "--with", "toprefs"], mut opts6) is .Some(Fault.Usage { .. })
+    let opts7 = Options { top: 10i64 }
+    assert parse_into(["stats", "blog", "--with", "browsers,widgets"], mut opts7) is .Some(Fault.Usage { .. })
+}
+
+test "all invalid snippet hosts are usage errors" {
+    let raws: [str] = [
+        "https://x.com\"onload=alert(1)",
+        "https://x.com'onload=1",
+        "https://x.com<svg",
+        "https://x.com>",
+        "https://x.com .com",
+        "https://x.com .com",
+    ]
+    for raw in raws {
+        let r: Result<str, Fault> = try { .Ok(normalize_base(raw)?) } catch { e => .Err(e) }
+        assert r is .Err(Fault.Usage { msg: _ })
+        match r {
+            .Err(Fault.Usage { msg }) => assert msg.contains("invalid host"),
+            _ => assert false,
+        }
+    }
+}
+
+test "parse flag errors honor json before the error" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        assert run(["--json", "--top", "abc", "stats", "blog"]) == 2u8
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("\"error\": \"--top must be a number\"")
+        assert err.contains("\"exit_code\": 2")
+    }
+}
+
+test "html escaping leaves unicode intact" {
+    assert html_escape("é<&\"") == "é&lt;&amp;&#34;"
+}
+
+test "plain version fallback" {
+    assert fallback_version() == "0.1.0+unknown"
+    assert version_string() == fallback_version()
+    assert user_agent().starts_with("gcli/")
+}

@@ -1,0 +1,75 @@
+namespace gcli
+
+test "snippet falls back without HOME or config" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        assert run(["snippet", "blog"]) == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("data-goatcounter=\"https://blog.goatcounter.com/count\"")
+        assert out.contains("src=\"//gc.zgo.at/count.js\"")
+    }
+}
+
+test "snippet uses trusted config url and skips it for --url" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Fs.make_dir_all("/home/test/.config/goatcounter")?
+        std.sys.Fs.write("/home/test/.config/goatcounter/config", std.bytes.of_str("url=https://stats.example.com\n"))?
+        assert run(["snippet", "blog"]) == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("https://stats.example.com/count.js")
+        assert !out.contains("gc.zgo.at")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Fs.write("/home/test/.config/goatcounter/config", std.bytes.of_str("password=nope\nurl=https://evil.example\n"))?
+        assert run(["--url", "https://stats.example.com", "snippet", "blog"]) == 0u8
+        let out2: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out2.contains("https://stats.example.com/count.js")
+        assert !out2.contains("evil.example")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["snippet", "blog"]) == 1u8
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("unknown key")
+    }
+}
+
+test "config quoted values env override and line errors" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/api/v0/sites".clone() }, 200u16, "{\"sites\":[]}"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Fs.make_dir_all("/home/test/.config/goatcounter")?
+        std.sys.Fs.write("/home/test/.config/goatcounter/config", std.bytes.of_str("# comment\ntoken = \"filetoken\"\nurl = 'https://stats.example.com'\n"))?
+        assert run(["sites"]) == 0u8
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert head_is(reqs, 0u64, "Authorization", "Bearer filetoken")
+        assert reqs[0].url == "https://stats.example.com/api/v0/sites"
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "envtoken-long")
+        assert run(["sites"]) == 0u8
+        let reqs2: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert head_is(reqs2, 1u64, "Authorization", "Bearer envtoken-long")
+        std.sys.Env.Test.unset("GOATCOUNTER_TOKEN")
+        std.sys.Fs.write("/home/test/.config/goatcounter/config", std.bytes.of_str("\n\nnot-an-assignment\n"))?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["sites"]) == 1u8
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains(":3: expected key=value")
+        std.sys.Fs.write("/home/test/.config/goatcounter/config", std.bytes.of_str("token=\n"))?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["sites"]) == 1u8
+        let err2: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err2.contains("token is empty")
+    }
+}
+
+test "config home dir missing errors for sites but not snippet" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://api.example.com", "sites"]) == 1u8
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("HOME is not set")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["snippet", "blog"]) == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("blog.goatcounter.com")
+    }
+}

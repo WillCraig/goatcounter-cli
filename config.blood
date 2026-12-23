@@ -1,0 +1,200 @@
+/// Loads the GoatCounter API token and optional API base URL from
+/// `GOATCOUNTER_TOKEN` and `~/.config/goatcounter/config` (or
+/// `%APPDATA%\goatcounter\config` on Windows). The token is never read
+/// from command-line arguments.
+namespace gcli
+
+pub struct Config {
+    pub token: str = ""
+    pub url: str = ""
+    pub path: str = ""
+}
+
+/// Config failures carry enough shape for `snippet` to ignore only the
+/// missing-home and loose-permission cases, as the Go client does.
+@derive(std.Eq)
+pub enum ConfigError {
+    Path { msg: str },
+    Loose { msg: str },
+    Other { msg: str },
+}
+
+pub fn config_fault(e: ConfigError) -> Fault {
+    match e {
+        ConfigError.Loose { msg } => Fault.Auth { msg: msg.clone() },
+        ConfigError.Path { msg } => Fault.Api { msg: msg.clone(), status: 0u16 },
+        ConfigError.Other { msg } => Fault.Api { msg: msg.clone(), status: 0u16 },
+    }
+}
+
+fn config_path() -> (str, Option<ConfigError>) needs { std.sys.Env } {
+    if std.sys.host_is_windows() {
+        match std.sys.Env.var("APPDATA") {
+            Option.Some(appdata) => {
+                if appdata.is_empty() {
+                    return ("", Option.Some(ConfigError.Path {
+                        msg: "APPDATA is not set; the config file is %APPDATA%\\goatcounter\\config".clone(),
+                    }))
+                }
+                let dir: str = std.path.join(appdata, "goatcounter")
+                return (std.path.join(dir, "config"), Option.None)
+            },
+            Option.None => {
+                return ("", Option.Some(ConfigError.Path {
+                    msg: "APPDATA is not set; the config file is %APPDATA%\\goatcounter\\config".clone(),
+                }))
+            },
+        }
+    }
+    match std.sys.Env.var("HOME") {
+        Option.Some(home) => {
+            if home.is_empty() {
+                return ("", Option.Some(ConfigError.Path {
+                    msg: "HOME is not set; the config file is ~/.config/goatcounter/config".clone(),
+                }))
+            }
+            let dir: str = std.path.join(home, ".config")
+            let gdir: str = std.path.join(dir, "goatcounter")
+            (std.path.join(gdir, "config"), Option.None)
+        },
+        Option.None => ("", Option.Some(ConfigError.Path {
+            msg: "HOME is not set; the config file is ~/.config/goatcounter/config".clone(),
+        })),
+    }
+}
+
+fn strip_quotes(s: str) -> str {
+    if s.len() >= 2u64 {
+        let first: u8 = s.byte(0u64)
+        let last: u8 = s.byte(s.len() - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return s[1u64..s.len() - 1u64].clone()
+        }
+    }
+    s.clone()
+}
+
+struct FileConfig {
+    token: str = ""
+    url: str = ""
+    found: bool = false
+}
+
+fn read_config_file(path: str) -> (FileConfig, Option<ConfigError>) needs { std.sys.Fs, std.sys.Env } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return (FileConfig {}, Option.None)
+            }
+            let detail: str = kind.message()
+            return (FileConfig {}, Option.Some(ConfigError.Other {
+                msg: "config file $path: $detail".clone(),
+            }))
+        },
+    }
+    if st.kind is .Dir {
+        return (FileConfig {}, Option.Some(ConfigError.Other {
+            msg: "config file $path is a directory".clone(),
+        }))
+    }
+    if !std.sys.host_is_windows() && (st.mode & 0o077u16) != 0u16 {
+        return (FileConfig {}, Option.Some(ConfigError.Loose {
+            msg: "config file $path is readable by group or other; run: chmod 0600 $path".clone(),
+        }))
+    }
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let detail: str = kind.message()
+            return (FileConfig {}, Option.Some(ConfigError.Other {
+                msg: "config file $path: $detail".clone(),
+            }))
+        },
+        std.Malformed { .. } => {
+            return (FileConfig {}, Option.Some(ConfigError.Other {
+                msg: "config file $path: invalid UTF-8".clone(),
+            }))
+        },
+    }
+    let cfg = FileConfig { found: true }
+    let lines: Vec<str> = std.text.lines(text)
+    let line_no: u64 = 0u64
+    for raw_line in lines {
+        line_no += 1u64
+        let line: str = std.text.trim(raw_line)
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let (key_raw, value_raw, has_eq) = cut_eq(line)
+        if !has_eq {
+            return (FileConfig {}, Option.Some(ConfigError.Other {
+                msg: "config file $path:$line_no: expected key=value".clone(),
+            }))
+        }
+        let key: str = std.text.trim(key_raw)
+        let value: str = strip_quotes(std.text.trim(value_raw))
+        if key == "token" {
+            if value.is_empty() {
+                return (FileConfig {}, Option.Some(ConfigError.Other {
+                    msg: "config file $path:$line_no: token is empty".clone(),
+                }))
+            }
+            cfg.token = value
+        } else if key == "url" {
+            cfg.url = value
+        } else {
+            return (FileConfig {}, Option.Some(ConfigError.Other {
+                msg: "config file $path:$line_no: unknown key ${json_quote(key)}".clone(),
+            }))
+        }
+    }
+    (cfg, Option.None)
+}
+
+fn apply_env_token(move cfg: Config) -> Config needs { std.sys.Env } {
+    match std.sys.Env.var("GOATCOUNTER_TOKEN") {
+        Option.Some(value) => {
+            let trimmed: str = std.text.trim(value)
+            if !trimmed.is_empty() {
+                cfg.token = trimmed
+            }
+        },
+        Option.None => (),
+    }
+    cfg
+}
+
+/// Loads environment and config-file values. Environment token wins.
+pub fn config_load() -> (Config, Option<ConfigError>) needs { std.sys.Env, std.sys.Fs } {
+    let (path, path_err) = config_path()
+    if path_err is .Some(e) {
+        return (Config {}, Option.Some(e))
+    }
+    let (fc, read_err) = read_config_file(path)
+    if read_err is .Some(e) {
+        return (Config { path }, Option.Some(e))
+    }
+    let cfg: Config = if fc.found {
+        Config { token: fc.token, url: fc.url, path }
+    } else {
+        Config { token: "", url: "", path }
+    }
+    (apply_env_token(move cfg), Option.None)
+}
+
+/// Snippet configuration: missing HOME/APPDATA, missing file, and loose
+/// permissions fall back to an empty config; other errors propagate.
+pub fn config_load_snippet() -> (Config, Option<ConfigError>) needs { std.sys.Env, std.sys.Fs } {
+    let (cfg, err) = config_load()
+    if err is .Some(e) {
+        match e {
+            ConfigError.Path { .. } => return (Config {}, Option.None),
+            ConfigError.Loose { .. } => return (Config {}, Option.None),
+            ConfigError.Other { .. } => return (Config {}, Option.Some(e)),
+        }
+    }
+    (cfg, Option.None)
+}

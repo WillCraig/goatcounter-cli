@@ -20,7 +20,7 @@ Exit codes: 0 success, 1 API or network error, 2 bad command line, 3 credentials
 
 ## Set up analytics on a site repo
 
-1. Run `gcli --version`. If it is missing, install from the project README (Homebrew, Scoop, `install.sh`, a GitHub release, or `go install github.com/WillCraig/goatcounter-cli/cmd/gcli@latest`). Do not download a binary from anywhere else.
+1. Run `gcli --version`. If it is missing, install from the project README (`install.sh`, a GitHub release, or `bun scripts/build.ts -o gcli` from source with the Blood toolchain). Do not download a binary from anywhere else.
 2. Confirm which token is in use before creating a site. This needs the same origin as `sites`.
 
    `gcli --json --url https://<existing-code>.goatcounter.com whoami`

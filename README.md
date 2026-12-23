@@ -1,36 +1,14 @@
 # gcli
 
-`gcli` is a small, dependency-free Go client for the [GoatCounter API](https://www.goatcounter.com/help/api). It lists, creates, reads, and updates sites, prints the tracking snippet, reads visitor totals, and downloads a CSV export.
-
-The binary is static (`CGO_ENABLED=0`). It uses only the Go standard library.
+`gcli` is a small command-line client for the [GoatCounter API](https://www.goatcounter.com/help/api), rebuilt in [Blood](https://github.com/anomalyco/blood). It lists, creates, reads, and updates sites, prints the tracking snippet, reads visitor totals, and downloads a CSV export.
 
 ## Install
 
 ### GitHub release
 
-Download the archive for your OS and architecture from [GitHub Releases](https://github.com/WillCraig/goatcounter-cli/releases) (`darwin`, `linux`, or `windows`; `amd64` or `arm64`). macOS and Linux archives are `.tar.gz`. Windows archives are `.zip`. Put `gcli` (or `gcli.exe`) on your `PATH`.
+Download the archive for your OS and architecture from [GitHub Releases](https://github.com/WillCraig/goatcounter-cli/releases) (`darwin` or `linux`; `amd64` or `arm64`). Put `gcli` on your `PATH`.
 
-Releases are published by manually dispatching the release workflow with a `v*` tag (see [Releasing](#releasing)); pushing a tag alone does not publish anything. This repository does not ship binaries until the first release is dispatched.
-
-### Homebrew
-
-Once the maintainer has made `WillCraig/homebrew-tap` public and published a release with `HOMEBREW_TAP_TOKEN` set (see [Releasing](#releasing)), the formula is published there:
-
-```sh
-brew tap WillCraig/homebrew-tap
-brew install gcli
-```
-
-Until those maintainer steps are done, `brew install gcli` will not work; use the GitHub release, the shell script below, or `go install`.
-
-### Scoop
-
-Once the same steps are done, the Scoop manifest is published to the `bucket/` directory of the same tap:
-
-```powershell
-scoop bucket add WillCraig https://github.com/WillCraig/homebrew-tap
-scoop install gcli
-```
+Releases are published by manually dispatching the release workflow with a `v*` tag (see [Releasing](#releasing)); pushing a tag alone does not publish anything.
 
 ### Shell script (macOS and Linux)
 
@@ -40,15 +18,18 @@ The script does not use sudo. It installs to `~/.local/bin` unless `GCLI_INSTALL
 curl -fsSL https://raw.githubusercontent.com/WillCraig/goatcounter-cli/main/install.sh | sh
 ```
 
-Pin a version with `GCLI_VERSION=v0.1.1`.
+Pin a version with `GCLI_VERSION=v0.1.28`.
 
 ### From source
 
+You need the Blood toolchain (`0.0.19` verified; `blood` on `PATH`), Bun, and Clang 16+. Then:
+
 ```sh
-go install github.com/WillCraig/goatcounter-cli/cmd/gcli@latest
+bun scripts/build.ts -o gcli
+install -m 755 gcli ~/.local/bin/gcli
 ```
 
-`gcli --version` prints `MAJOR.MINOR.PATCH` (see `AGENTS.md`). A local `go build` without a version stamp prints `0.1.0+unknown`. A release binary prints the git-derived version GoReleaser linked in.
+`gcli --version` prints `MAJOR.MINOR.PATCH` (see `AGENTS.md`). The build script stamps the git-derived version into the binary; a plain `blood run` or `blood build` without the script prints `0.1.0+unknown`.
 
 ## Configure
 
@@ -141,24 +122,18 @@ The tracking snippet is a pageview beacon to your GoatCounter site. Put it only 
 ## Development
 
 ```sh
-go build -o gcli ./cmd/gcli
-go vet ./...
-go test ./...
+blood check
+blood lint
+blood test
+bun scripts/build.ts -o gcli
+bun test scripts/version.test.ts
+bun scripts/version.ts --check --check-built
 ```
 
-Tests use `net/http/httptest`. They do not call goatcounter.com.
+The Blood tests use an in-memory `http.Client.Stub`, memory filesystem, and captured stdio; they do not call goatcounter.com.
 
-CI runs `go vet` and `go test` on `ubuntu-latest`, `windows-latest`, and `macos-latest`. The release workflow runs on `ubuntu-latest` when manually dispatched with a `v*` tag and publishes archives and `checksums.txt` with [GoReleaser](.goreleaser.yaml). When the `HOMEBREW_TAP_TOKEN` secret is set it also publishes the Homebrew formula and Scoop manifest to `WillCraig/homebrew-tap`; when the secret is absent it skips those two cleanly and the release still succeeds. The default `GITHUB_TOKEN` can publish the GitHub release for this repository only — it cannot push to the tap.
+CI runs `blood check`, `blood lint`, `blood test`, the stamped Blood build, the version script tests, and a built-binary version check on `ubuntu-latest`. The release workflow runs when manually dispatched with a `v*` tag and builds native or cross-compiled Blood binaries for macOS and Linux (arm64 and amd64), publishing `gcli_<version>_<os>_<arch>.tar.gz` archives and `checksums.txt`. The workflow then smoke-tests `install.sh` on Ubuntu and macOS.
 
 ## Releasing
 
-Publishing a release is manual: dispatch `.github/workflows/release.yml` with the `v*` tag to release. CI creates per-commit tags on `main` automatically, but a pushed tag never publishes a release by itself. The workflow verifies the computed version matches the tag, builds all six OS/arch archives plus `checksums.txt`, publishes the GitHub release, and then a smoke job runs `./install.sh` from that tag on `ubuntu-latest` and `macos-latest` and checks the installed binary's `--version` against the tag.
-
-Publishing the Homebrew formula and Scoop manifest to `WillCraig/homebrew-tap` needs these one-time maintainer steps, which only the maintainer can do:
-
-1. Create a fine-grained personal access token with **Contents: read/write**, scoped to the `WillCraig/homebrew-tap` repository only.
-2. Add it to this repository as the Actions secret `HOMEBREW_TAP_TOKEN` (Settings → Secrets and variables → Actions). The release workflow passes it to GoReleaser as the `HOMEBREW_TAP_TOKEN` env var, and `.goreleaser.yaml` uses it as the `token` for both tap repositories.
-3. Make `WillCraig/homebrew-tap` public before advertising `brew`/`scoop` installs. It is currently private and contains only an unrelated cask under `Casks/` plus a README — there is no `Formula/` or `bucket/` yet; the first release published with the token creates them.
-4. Dispatch the release workflow with the latest `v*` tag.
-
-Until step 2 is done, a dispatched release still succeeds with the archives and `checksums.txt` (which is what `install.sh` needs), but GoReleaser skips the formula and manifest publishing — look for the `brew.skip_upload` / `scoop.skip_upload` lines, and the workflow's notice, in the logs.
+Publishing a release is manual: dispatch `.github/workflows/release.yml` with the `v*` tag to release. CI creates per-commit tags on `main` automatically, but a pushed tag never publishes a release by itself. The workflow verifies the computed version matches the tag, builds the macOS and Linux archives plus `checksums.txt`, publishes the GitHub release, and then runs `./install.sh` from that tag and checks the installed binary's `--version` against the tag.

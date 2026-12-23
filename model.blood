@@ -1,0 +1,241 @@
+/// Shared data types for `gcli`: command-line options, typed failures,
+/// and the slice of the GoatCounter API v0 payloads the CLI keeps.
+namespace gcli
+
+/// A failure the CLI reports to the user. `Usage` exits 2, `Auth` exits 3,
+/// and `Api` exits 1 (or 3 when its recorded HTTP status is 401/403).
+@derive(std.Eq)
+pub enum Fault {
+    Usage { msg: str },
+    Auth { msg: str },
+    Api { msg: str, status: u16 = 0u16 },
+}
+
+/// Parsed command-line options. Numeric defaults match the Go client.
+pub struct Options {
+    pub json: bool = false
+    pub help: bool = false
+    pub version: bool = false
+    pub url: str = ""
+    pub config_url: str = ""
+    pub link_domain: str = ""
+    pub from: str = ""
+    pub to: str = ""
+    pub top: i64 = 10
+    pub top_set: bool = false
+    pub all: bool = false
+    pub previous: bool = false
+    pub after: i64 = 0
+    pub after_set: bool = false
+    pub out: str = ""
+    pub path: str = ""
+    pub with: str = ""
+    pub with_pages: Vec<str> = []
+    pub export_id: i64 = 0
+    pub export_id_set: bool = false
+    pub start_from_hit_id: i64 = 0
+    pub start_from_hit_id_set: bool = false
+    pub command: str = ""
+    pub args: Vec<str> = []
+}
+
+/// One site object from `/api/v0/sites`.
+@derive(std.Json, std.Eq)
+pub struct Site {
+    pub id: i64 = 0
+    pub parent: Option<i64> = Option.None
+    pub code: str = ""
+    pub cname: Option<str> = Option.None
+    pub link_domain: str = ""
+    pub received_data: bool = false
+}
+
+/// One path row from `/api/v0/paths`.
+@derive(std.Json, std.Eq)
+pub struct SitePath {
+    pub id: i64 = 0
+    pub path: str = ""
+    pub title: str = ""
+    pub event: bool = false
+}
+
+/// `/api/v0/paths` payload. Arrays are options because JSON `null` is
+/// accepted as an empty list, matching Go's encoding/json.
+@derive(std.Json)
+pub struct PathsPage {
+    pub paths: Option<Vec<SitePath>> = Option.None
+    pub more: bool = false
+}
+
+/// One element of the stats series on totals and hits.
+@derive(std.Json)
+pub struct DayStat {
+    pub day: str = ""
+    pub hourly: Option<Vec<i64>> = Option.None
+    pub daily: i64 = 0
+    pub weekly: Option<i64> = Option.None
+    pub monthly: Option<i64> = Option.None
+}
+
+/// One row from `/api/v0/stats/hits`.
+@derive(std.Json)
+pub struct Hit {
+    pub count: i64 = 0
+    pub path_id: i64 = 0
+    pub path: str = ""
+    pub event: bool = false
+    pub title: str = ""
+    pub max: i64 = 0
+    pub stats: Option<Vec<DayStat>> = Option.None
+}
+
+/// One element of a stats breakdown list.
+@derive(std.Json)
+pub struct HitStat {
+    pub id: str = ""
+    pub name: str = ""
+    pub count: i64 = 0
+}
+
+/// One row from `/api/v0/stats/toprefs` or `/api/v0/stats/hits/{id}`.
+@derive(std.Json)
+pub struct Ref {
+    pub name: str = ""
+    pub count: i64 = 0
+    pub ref_scheme: str = ""
+}
+
+/// `/api/v0/stats/total` payload.
+@derive(std.Json)
+pub struct Total {
+    pub total: i64 = 0
+    pub total_events: i64 = 0
+    pub total_utc: i64 = 0
+    pub stats: Option<Vec<DayStat>> = Option.None
+}
+
+/// `/api/v0/stats/hits` payload.
+@derive(std.Json)
+pub struct HitsPage {
+    pub hits: Option<Vec<Hit>> = Option.None
+    pub total: i64 = 0
+    pub more: bool = false
+}
+
+/// `/api/v0/stats/toprefs` payload.
+@derive(std.Json)
+pub struct RefsPage {
+    pub stats: Option<Vec<Ref>> = Option.None
+    pub more: bool = false
+}
+
+/// `/api/v0/stats/hits/{pathID}` payload.
+@derive(std.Json)
+pub struct PathRefsPage {
+    pub refs: Option<Vec<Ref>> = Option.None
+    pub more: bool = false
+}
+
+/// `/api/v0/stats/{page}` payload.
+@derive(std.Json)
+pub struct StatPage {
+    pub stats: Option<Vec<HitStat>> = Option.None
+    pub more: bool = false
+}
+
+/// Export status object returned by the API.
+@derive(std.Json)
+pub struct Export {
+    pub id: i64 = 0
+    pub format: str = ""
+    pub finished_at: Option<str> = Option.None
+    pub error: Option<str> = Option.None
+    pub num_rows: Option<i64> = Option.None
+    pub last_hit_id: Option<i64> = Option.None
+}
+
+/// `/api/v0/me` token object.
+@derive(std.Json)
+pub struct TokenInfo {
+    pub name: str = ""
+    pub permissions: u64 = 0u64
+    pub sites: Option<Vec<i64>> = Option.None
+}
+
+/// `/api/v0/sites` envelope.
+@derive(std.Json)
+pub struct SitesEnvelope {
+    pub sites: Option<Vec<Site>> = Option.None
+}
+
+/// `/api/v0/me` envelope.
+@derive(std.Json)
+pub struct MeEnvelope {
+    pub token: Option<TokenInfo> = Option.None
+}
+
+/// Output row for `sites` and `site create` (`cname` may be null).
+pub struct SiteRow {
+    pub id: i64 = 0
+    pub code: str = ""
+    pub cname: Option<str> = Option.None
+    pub link_domain: str = ""
+    pub dashboard: str = ""
+}
+
+/// Output row for `site get` and `site update`.
+pub struct SiteDetailRow {
+    pub id: i64 = 0
+    pub parent: Option<i64> = Option.None
+    pub code: str = ""
+    pub cname: Option<str> = Option.None
+    pub link_domain: str = ""
+    pub received_data: bool = false
+    pub dashboard: str = ""
+}
+
+pub struct StatsPageOut {
+    pub count: i64 = 0
+    pub path_id: i64 = 0
+    pub path: str = ""
+    pub event: bool = false
+    pub title: str = ""
+    pub max: i64 = 0
+    pub by_day: Vec<DayStat> = []
+}
+
+pub struct BreakdownRow {
+    pub id: str = ""
+    pub name: str = ""
+    pub count: i64 = 0
+}
+
+pub struct BreakdownOut {
+    pub rows: Vec<BreakdownRow> = []
+    pub more: bool = false
+}
+
+pub struct StatsPrevious {
+    pub from: str = ""
+    pub to: str = ""
+    pub total: i64 = 0
+    pub total_events: i64 = 0
+    pub total_utc: i64 = 0
+}
+
+pub struct StatsOut {
+    pub code: str = ""
+    pub url: str = ""
+    pub from: str = ""
+    pub to: str = ""
+    pub total: i64 = 0
+    pub total_events: i64 = 0
+    pub total_utc: i64 = 0
+    pub by_day: Vec<DayStat> = []
+    pub pages: Vec<StatsPageOut> = []
+    pub more_pages: bool = false
+    pub referrers: Vec<Ref> = []
+    pub more_referrers: bool = false
+    pub breakdowns: Vec<(str, BreakdownOut)> = []
+    pub previous: Option<StatsPrevious> = Option.None
+}

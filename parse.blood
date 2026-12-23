@@ -1,0 +1,349 @@
+/// Command-line parsing and validation. Every error is a `Fault.Usage`
+/// (exit 2) and is produced before any network call.
+namespace gcli
+
+fn is_value_flag(name: str) -> bool {
+    match name {
+        "url" | "link-domain" | "from" | "to" | "top" | "out" | "path" | "with"
+            | "id" | "start-from-hit-id" | "after" => true,
+        _ => false,
+    }
+}
+
+/// Pulls flags from anywhere on the command line. `--` ends flag parsing.
+fn split_flags(args: [str]) -> (Vec<str>, Vec<str>) fails { Fault } {
+    let flags: Vec<str> = []
+    let pos: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--" {
+            let j: u64 = i + 1u64
+            while j < args.len() {
+                pos.push(args[j].clone())
+                j += 1u64
+            }
+            break
+        }
+        if a == "-" || !a.starts_with("-") {
+            pos.push(a.clone())
+            i += 1u64
+            continue
+        }
+        flags.push(a.clone())
+        let (name, _value, has_value) = cut_eq(trim_left_dashes(a))
+        if !has_value && is_value_flag(name) {
+            if i + 1u64 >= args.len() {
+                fail fault_usage("flag --$name needs a value")
+            }
+            i += 1u64
+            flags.push(args[i].clone())
+        }
+        i += 1u64
+    }
+    (flags, pos)
+}
+
+fn parse_bool_flag(name: str, value: str, has_value: bool) -> bool fails { Fault } {
+    if !has_value { return true }
+    let low: str = std.text.ascii_lower_str(value)
+    if low == "true" || low == "1" { return true }
+    if low == "false" || low == "0" { return false }
+    fail fault_usage("--$name must be true or false")
+}
+
+fn parse_with(raw: str) -> Vec<str> fails { Fault } {
+    if std.text.trim(raw).is_empty() {
+        fail fault_usage("--with has an empty page name")
+    }
+    let pages: Vec<str> = []
+    let seen: Vec<str> = []
+    for part in std.text.split(raw, ",") {
+        let name: str = std.text.trim(part)
+        if name.is_empty() {
+            fail fault_usage("--with has an empty page name")
+        }
+        if name == "toprefs" {
+            fail fault_usage("--with toprefs is invalid; referrers are already included")
+        }
+        let allowed: bool = name == "browsers" || name == "systems" || name == "locations" ||
+            name == "languages" || name == "sizes" || name == "campaigns"
+        if !allowed {
+            fail fault_usage("--with page \"$name\" is not one of browsers, systems, locations, languages, sizes, campaigns")
+        }
+        for prev in seen {
+            if prev == name {
+                fail fault_usage("--with lists \"$name\" more than once")
+            }
+        }
+        seen.push(name.clone())
+        pages.push(name)
+    }
+    pages
+}
+
+const SITE_USAGE: str = "usage: gcli site create <code> [--link-domain URL] | gcli site get <id> [--json] [--url URL] | gcli site update <id> --link-domain URL [--json] [--url URL]"
+
+fn used_stats_only(opts: Options) -> bool {
+    opts.link_domain != "" || opts.from != "" || opts.to != "" || opts.top_set || opts.all ||
+        opts.previous || opts.after_set || opts.out != "" || opts.path != "" || opts.with != "" ||
+        opts.export_id_set || opts.start_from_hit_id_set
+}
+
+fn validate_command(opts: Options) -> Option<Fault> {
+    let cmd: str = opts.command
+    if cmd == "sites" {
+        if opts.args.len() != 0u64 { return Option.Some(fault_usage("sites takes no arguments")) }
+        if used_stats_only(opts) { return Option.Some(fault_usage("sites accepts only --json and --url")) }
+        return Option.None
+    }
+    if cmd == "whoami" {
+        if opts.args.len() != 0u64 { return Option.Some(fault_usage("whoami takes no arguments")) }
+        if opts.link_domain != "" || opts.from != "" || opts.to != "" || opts.top_set || opts.all ||
+            opts.previous || opts.after_set || opts.out != "" || opts.path != "" || opts.with != "" {
+            return Option.Some(fault_usage("whoami accepts only --json and --url"))
+        }
+        return Option.None
+    }
+    if cmd == "site" {
+        if opts.args.len() < 1u64 { return Option.Some(fault_usage(SITE_USAGE)) }
+        let sub: str = opts.args[0]
+        if sub == "create" {
+            if opts.args.len() != 2u64 { return Option.Some(fault_usage(SITE_USAGE)) }
+            try { check_code(opts.args[1])? } catch { f => return Option.Some(f) }
+            if opts.link_domain != "" {
+                try { check_link(opts.link_domain)? } catch { f => return Option.Some(f) }
+            }
+            if opts.from != "" || opts.to != "" || opts.top_set || opts.all || opts.previous ||
+                opts.after_set || opts.out != "" || opts.path != "" || opts.with != "" ||
+                opts.export_id_set || opts.start_from_hit_id_set {
+                return Option.Some(fault_usage("site create accepts --json, --url, and --link-domain"))
+            }
+            return Option.None
+        }
+        if sub == "get" {
+            if opts.args.len() != 2u64 { return Option.Some(fault_usage(SITE_USAGE)) }
+            try { let _id = parse_site_id(opts.args[1])? } catch { f => return Option.Some(f) }
+            if opts.link_domain != "" {
+                return Option.Some(fault_usage("site get does not accept --link-domain"))
+            }
+            if used_stats_only(opts) {
+                return Option.Some(fault_usage("site get accepts only --json and --url"))
+            }
+            return Option.None
+        }
+        if sub == "update" {
+            if opts.args.len() != 2u64 { return Option.Some(fault_usage(SITE_USAGE)) }
+            try { let _id = parse_site_id(opts.args[1])? } catch { f => return Option.Some(f) }
+            if opts.link_domain.is_empty() {
+                return Option.Some(fault_usage("site update requires --link-domain URL"))
+            }
+            try { check_link(opts.link_domain)? } catch { f => return Option.Some(f) }
+            if opts.from != "" || opts.to != "" || opts.top_set || opts.all || opts.previous ||
+                opts.after_set || opts.out != "" || opts.path != "" || opts.with != "" ||
+                opts.export_id_set || opts.start_from_hit_id_set {
+                return Option.Some(fault_usage("site update accepts --json, --url, and --link-domain"))
+            }
+            return Option.None
+        }
+        return Option.Some(fault_usage("unknown site subcommand \"$sub\"; $SITE_USAGE"))
+    }
+    if cmd == "snippet" {
+        if opts.args.len() != 1u64 {
+            return Option.Some(fault_usage("usage: gcli snippet <code>"))
+        }
+        try { check_code(opts.args[0])? } catch { f => return Option.Some(f) }
+        if used_stats_only(opts) {
+            return Option.Some(fault_usage("snippet accepts only --json and --url"))
+        }
+        return Option.None
+    }
+    if cmd == "paths" {
+        if opts.args.len() != 1u64 {
+            return Option.Some(fault_usage("usage: gcli paths <code> [--after ID] [--json] [--url URL]"))
+        }
+        try { check_code(opts.args[0])? } catch { f => return Option.Some(f) }
+        if opts.link_domain != "" || opts.from != "" || opts.to != "" || opts.top_set || opts.all ||
+            opts.previous || opts.out != "" || opts.path != "" || opts.with != "" ||
+            opts.export_id_set || opts.start_from_hit_id_set {
+            return Option.Some(fault_usage("paths accepts --json, --url, and --after"))
+        }
+        return Option.None
+    }
+    if cmd == "stats" {
+        if opts.args.len() != 1u64 {
+            return Option.Some(fault_usage("usage: gcli stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N] [--all] [--path PATH] [--with LIST] [--previous]"))
+        }
+        try { check_code(opts.args[0])? } catch { f => return Option.Some(f) }
+        if opts.all && opts.top_set {
+            return Option.Some(fault_usage("--all and --top cannot be used together"))
+        }
+        if opts.top < 1i64 || opts.top > 100i64 {
+            return Option.Some(fault_usage("--top must be from 1 to 100"))
+        }
+        let start: str = try { day(opts.from, false)? } catch { f => return Option.Some(f) }
+        let end: str = try { day(opts.to, true)? } catch { f => return Option.Some(f) }
+        if !start.is_empty() && !end.is_empty() && start > end {
+            return Option.Some(fault_usage("--from must not be after --to (inverted date range)"))
+        }
+        if opts.previous && (opts.from.is_empty() || opts.to.is_empty()) {
+            return Option.Some(fault_usage("--previous requires both --from and --to"))
+        }
+        if opts.link_domain != "" || opts.after_set || opts.out != "" || opts.export_id_set ||
+            opts.start_from_hit_id_set {
+            return Option.Some(fault_usage("stats accepts --json, --url, --from, --to, --top, --all, --path, --with, and --previous"))
+        }
+        return Option.None
+    }
+    if cmd == "export" {
+        if opts.args.len() != 1u64 {
+            return Option.Some(fault_usage("usage: gcli export <code> [--out FILE] [--id N] [--start-from-hit-id N]"))
+        }
+        try { check_code(opts.args[0])? } catch { f => return Option.Some(f) }
+        if opts.export_id_set && opts.start_from_hit_id_set {
+            return Option.Some(fault_usage("--id and --start-from-hit-id cannot be used together"))
+        }
+        if opts.link_domain != "" || opts.from != "" || opts.to != "" || opts.top_set || opts.all ||
+            opts.previous || opts.after_set || opts.path != "" || opts.with != "" {
+            return Option.Some(fault_usage("export accepts --json, --url, --out, --id, and --start-from-hit-id"))
+        }
+        return Option.None
+    }
+    Option.Some(fault_usage("unknown command \"$cmd\""))
+}
+
+/// Applies parsed flags to `opts`. Returns a Usage fault instead of failing
+/// so Run still knows whether `--json` was already seen.
+fn apply_flags(flags: [str], mut opts: Options) -> Option<Fault> {
+    let i: u64 = 0u64
+    while i < flags.len() {
+        let f: str = flags[i]
+        if !f.starts_with("-") {
+            return Option.Some(fault_usage("internal parse error"))
+        }
+        let (name, value, has_value) = cut_eq(trim_left_dashes(f))
+        let value_owned: str = value
+        let has_value_owned: bool = has_value
+        let err: Option<Fault> = Option.None
+        if name == "json" {
+            let b: bool = try { parse_bool_flag(name, value_owned, has_value_owned)? } catch { e => { err = Option.Some(e); false } }
+            if err is .None { opts.json = b }
+        } else if name == "help" || name == "h" {
+            let b: bool = try { parse_bool_flag(name, value_owned, has_value_owned)? } catch { e => { err = Option.Some(e); false } }
+            if err is .None { opts.help = b }
+        } else if name == "version" {
+            let b: bool = try { parse_bool_flag(name, value_owned, has_value_owned)? } catch { e => { err = Option.Some(e); false } }
+            if err is .None { opts.version = b }
+        } else if name == "all" {
+            let b: bool = try { parse_bool_flag(name, value_owned, has_value_owned)? } catch { e => { err = Option.Some(e); false } }
+            if err is .None { opts.all = b }
+        } else if name == "previous" {
+            let b: bool = try { parse_bool_flag(name, value_owned, has_value_owned)? } catch { e => { err = Option.Some(e); false } }
+            if err is .None { opts.previous = b }
+        } else if is_value_flag(name) {
+            if !has_value_owned {
+                if i + 1u64 >= flags.len() {
+                    return Option.Some(fault_usage("flag --$name needs a value"))
+                }
+                i += 1u64
+                value_owned = flags[i].clone()
+                has_value_owned = true
+            }
+            if name == "url" {
+                opts.url = value_owned
+            } else if name == "link-domain" {
+                opts.link_domain = value_owned
+            } else if name == "from" {
+                opts.from = value_owned
+            } else if name == "to" {
+                opts.to = value_owned
+            } else if name == "out" {
+                opts.out = value_owned
+            } else if name == "path" {
+                if value_owned.is_empty() {
+                    return Option.Some(fault_usage("--path needs a value"))
+                }
+                opts.path = value_owned
+            } else if name == "top" {
+                let n: i64 = try { parse_i64_or_fault(value_owned, "top")? } catch { e => return Option.Some(e) }
+                opts.top = n
+                opts.top_set = true
+            } else if name == "after" {
+                let n: i64 = try { parse_positive_id(value_owned, "after")? } catch { e => return Option.Some(e) }
+                opts.after = n
+                opts.after_set = true
+            } else if name == "id" {
+                let n: i64 = try { parse_positive_id(value_owned, "id")? } catch { e => return Option.Some(e) }
+                opts.export_id = n
+                opts.export_id_set = true
+            } else if name == "start-from-hit-id" {
+                let n: i64 = try { parse_positive_id(value_owned, "start-from-hit-id")? } catch { e => return Option.Some(e) }
+                opts.start_from_hit_id = n
+                opts.start_from_hit_id_set = true
+            } else if name == "with" {
+                if !opts.with.is_empty() {
+                    return Option.Some(fault_usage("--with was set more than once"))
+                }
+                opts.with = value_owned
+                let pages: Vec<str> = try { parse_with(opts.with)? } catch { e => return Option.Some(e) }
+                opts.with_pages = pages
+            }
+        } else {
+            return Option.Some(fault_usage("unknown flag --$name"))
+        }
+        if err is .Some(e) {
+            return Option.Some(e)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+/// Parses argv into `opts`. Returns a fault instead of the more usual
+/// Failure type so `Run` can inspect `opts.json` for error formatting.
+pub fn parse_into(args: [str], mut opts: Options) -> Option<Fault> {
+    let (flags, pos): (Vec<str>, Vec<str>) = try {
+        split_flags(args)?
+    } catch {
+        f => return Option.Some(f),
+    }
+    let flag_fault: Option<Fault> = apply_flags(flags, mut opts)
+    if flag_fault is .Some(f) {
+        return Option.Some(f)
+    }
+    if opts.help || opts.version {
+        if pos.len() > 0u64 && !opts.help {
+            return Option.Some(fault_usage("--version does not take arguments"))
+        }
+        return Option.None
+    }
+    if pos.len() == 0u64 {
+        return Option.Some(fault_usage("missing command"))
+    }
+    if pos[0] == "help" {
+        opts.help = true
+        return Option.None
+    }
+    opts.command = pos[0].clone()
+    let rest: Vec<str> = []
+    for j in 1..pos.len() {
+        rest.push(pos[j].clone())
+    }
+    opts.args = rest
+    validate_command(opts)
+}
+
+/// Resolves the API origin: --url, then config url, then hosted by code.
+pub fn resolve_base(code: str, opts: Options) -> str fails { Fault } {
+    let raw: str = if !opts.url.is_empty() {
+        opts.url
+    } else if !opts.config_url.is_empty() {
+        opts.config_url
+    } else {
+        if code.is_empty() {
+            fail fault_usage("set --url or url= in the config file (an existing site, or the self-hosted origin)")
+        }
+        "https://$code.goatcounter.com"
+    }
+    normalize_base(raw)?
+}

@@ -1,0 +1,651 @@
+/// JSON document builders and human-readable rendering. JSON output is
+/// compact-built then pretty-printed with two-space indentation, matching
+/// `json.Encoder.SetIndent("", "  ")`.
+namespace gcli
+
+pub fn write_out(s: str) needs { std.sys.Stdio } fails { Fault } {
+    try {
+        std.sys.Stdio.write_out(s)?
+    } catch {
+        std.sys.IoError { .. } => fail fault_api("write stdout failed", 0u16),
+    }
+}
+
+pub fn write_bytes_out(bytes: [u8]) needs { std.sys.Stdio } fails { Fault } {
+    try {
+        std.sys.Stdio.write_out(bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail fault_api("write stdout failed", 0u16),
+    }
+}
+
+pub fn emit_json(doc: str) needs { std.sys.Stdio } fails { Fault } {
+    let pretty: str = try {
+        std.json.format_pretty(doc)?
+    } catch {
+        std.json.Bad { .. } => fail fault_api("invalid JSON output", 0u16),
+    }
+    write_out("$pretty\n")?
+}
+
+fn emit_json_to_stderr_inner(doc: str) needs { std.sys.Stdio } {
+    let pretty_opt: Option<str> = try {
+        Option.Some(std.json.format_pretty(doc)?)
+    } catch {
+        _ => Option<str>.None,
+    }
+    match pretty_opt {
+        Option.Some(pretty) => std.sys.Stdio.eprintln(pretty),
+        Option.None => std.sys.Stdio.eprintln(doc),
+    }
+}
+
+pub fn emit_fail_json(msg: str, code: u8) needs { std.sys.Stdio } {
+    let doc: str = "{\"error\":${json_str(msg)},\"exit_code\":$code}"
+    emit_json_to_stderr_inner(doc)
+}
+
+pub fn json_obj(fields: Vec<str>) -> str {
+    let out: str = "{"
+    for i in 0..fields.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(fields[i])
+    }
+    out.push("}")
+    out
+}
+
+pub fn json_arr(items: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(items[i])
+    }
+    out.push("]")
+    out
+}
+
+pub fn json_str(s: str) -> str {
+    std.json.encode(s)
+}
+
+pub fn json_opt_str(move o: Option<str>) -> str {
+    match move o {
+        Option.Some(v) => json_str(v),
+        Option.None => "null",
+    }
+}
+
+pub fn json_opt_i64(o: Option<i64>) -> str {
+    match o {
+        Option.Some(v) => "$v",
+        Option.None => "null",
+    }
+}
+
+pub fn json_opt_u64(o: Option<u64>) -> str {
+    match o {
+        Option.Some(v) => "$v",
+        Option.None => "null",
+    }
+}
+
+fn json_bool(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+fn day_stat_json(move d: DayStat) -> str {
+    match move d {
+        DayStat { day, hourly, daily, weekly, monthly } => {
+            let fields: Vec<str> = []
+            fields.push("\"day\":${json_str(day)}")
+            match move hourly {
+                Option.Some(list) => {
+                    if !list.is_empty() {
+                        let items: Vec<str> = []
+                        for v in list {
+                            items.push("$v")
+                        }
+                        fields.push("\"hourly\":${json_arr(items)}")
+                    }
+                },
+                Option.None => (),
+            }
+            fields.push("\"daily\":$daily")
+            match weekly {
+                Option.Some(v) => if v != 0i64 { fields.push("\"weekly\":$v") },
+                Option.None => (),
+            }
+            match monthly {
+                Option.Some(v) => if v != 0i64 { fields.push("\"monthly\":$v") },
+                Option.None => (),
+            }
+            json_obj(fields)
+        },
+    }
+}
+
+fn day_stats_json(move days: Vec<DayStat>) -> str {
+    let items: Vec<str> = []
+    for d in move days {
+        items.push(day_stat_json(move d))
+    }
+    json_arr(items)
+}
+
+pub fn site_row_json(move r: SiteRow) -> str {
+    match move r {
+        SiteRow { id, code, cname, link_domain, dashboard } => {
+            let fields: Vec<str> = [
+                "\"id\":$id",
+                "\"code\":${json_str(code)}",
+                "\"cname\":${json_opt_str(move cname)}",
+                "\"link_domain\":${json_str(link_domain)}",
+                "\"dashboard\":${json_str(dashboard)}",
+            ]
+            json_obj(fields)
+        },
+    }
+}
+
+pub fn sites_json(move rows: Vec<SiteRow>) -> str {
+    let items: Vec<str> = []
+    for row in move rows {
+        items.push(site_row_json(move row))
+    }
+    let fields: Vec<str> = ["\"sites\":${json_arr(items)}"]
+    json_obj(fields)
+}
+
+pub fn site_detail_row_json(move r: SiteDetailRow) -> str {
+    match move r {
+        SiteDetailRow { id, parent, code, cname, link_domain, received_data, dashboard } => {
+            let fields: Vec<str> = [
+                "\"id\":$id",
+                "\"parent\":${json_opt_i64(parent)}",
+                "\"code\":${json_str(code)}",
+                "\"cname\":${json_opt_str(move cname)}",
+                "\"link_domain\":${json_str(link_domain)}",
+                "\"received_data\":${json_bool(received_data)}",
+                "\"dashboard\":${json_str(dashboard)}",
+            ]
+            json_obj(fields)
+        },
+    }
+}
+
+pub fn site_detail_json(move r: SiteDetailRow) -> str {
+    let fields: Vec<str> = ["\"site\":${site_detail_row_json(move r)}"]
+    json_obj(fields)
+}
+
+pub fn site_create_json(move r: SiteRow) -> str {
+    let fields: Vec<str> = ["\"site\":${site_row_json(move r)}"]
+    json_obj(fields)
+}
+
+pub fn snippet_json(code: str, count_url: str, script: str) -> str {
+    let fields: Vec<str> = [
+        "\"code\":${json_str(code)}",
+        "\"count_url\":${json_str(count_url)}",
+        "\"script\":${json_str(script)}",
+    ]
+    json_obj(fields)
+}
+
+fn path_json(move p: SitePath) -> str {
+    match move p {
+        SitePath { id, path, title, event } => {
+            let fields: Vec<str> = [
+                "\"id\":$id",
+                "\"path\":${json_str(path)}",
+                "\"title\":${json_str(title)}",
+                "\"event\":${json_bool(event)}",
+            ]
+            json_obj(fields)
+        },
+    }
+}
+
+pub fn paths_json(move rows: Vec<SitePath>, more: bool) -> str {
+    let items: Vec<str> = []
+    for row in move rows {
+        items.push(path_json(move row))
+    }
+    let fields: Vec<str> = [
+        "\"paths\":${json_arr(items)}",
+        "\"more\":${json_bool(more)}",
+    ]
+    json_obj(fields)
+}
+
+fn permission_entries(bits: u64) -> Vec<(str, bool)> {
+    // `(text, is_number)` in Go's FormatPermissions order.
+    let out: Vec<(str, bool)> = []
+    if (bits & (1u64 << 1u64)) != 0u64 { out.push(("count".clone(), false)) }
+    if (bits & (1u64 << 2u64)) != 0u64 { out.push(("export".clone(), false)) }
+    if (bits & (1u64 << 3u64)) != 0u64 { out.push(("site-read".clone(), false)) }
+    if (bits & (1u64 << 4u64)) != 0u64 { out.push(("site-create".clone(), false)) }
+    if (bits & (1u64 << 5u64)) != 0u64 { out.push(("site-update".clone(), false)) }
+    if (bits & (1u64 << 6u64)) != 0u64 { out.push(("stats".clone(), false)) }
+    let known: u64 = (1u64 << 1u64) | (1u64 << 2u64) | (1u64 << 3u64) | (1u64 << 4u64) | (1u64 << 5u64) | (1u64 << 6u64)
+    let unknown: u64 = bits & ~known
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let bit: u64 = 1u64 << i
+        if (unknown & bit) != 0u64 {
+            let text: str = "$bit"
+            out.push((text, true))
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn whoami_json(name: str, sites: Vec<i64>, permissions: u64) -> str {
+    let site_items: Vec<str> = []
+    for id in sites {
+        site_items.push("$id")
+    }
+    let perm_items: Vec<str> = []
+    for entry in permission_entries(permissions) {
+        if entry.1 {
+            perm_items.push(entry.0.clone())
+        } else {
+            perm_items.push(json_str(entry.0))
+        }
+    }
+    let fields: Vec<str> = [
+        "\"name\":${json_str(name)}",
+        "\"sites\":${json_arr(site_items)}",
+        "\"permissions\":${json_arr(perm_items)}",
+    ]
+    json_obj(fields)
+}
+
+// --- stats JSON -----------------------------------------------------------
+
+fn ref_json(move r: Ref) -> str {
+    match move r {
+        Ref { name, count, ref_scheme } => {
+            let fields: Vec<str> = [
+                "\"name\":${json_str(name)}",
+                "\"count\":$count",
+                "\"ref_scheme\":${json_str(ref_scheme)}",
+            ]
+            json_obj(fields)
+        },
+    }
+}
+
+fn stats_page_json(move p: StatsPageOut) -> str {
+    match move p {
+        StatsPageOut { count, path_id, path, event, title, max, by_day } => {
+            let fields: Vec<str> = [
+                "\"count\":$count",
+                "\"path_id\":$path_id",
+                "\"path\":${json_str(path)}",
+                "\"event\":${json_bool(event)}",
+                "\"title\":${json_str(title)}",
+                "\"max\":$max",
+                "\"by_day\":${day_stats_json(move by_day)}",
+            ]
+            json_obj(fields)
+        },
+    }
+}
+
+fn breakdown_row_json(move r: BreakdownRow) -> str {
+    match move r {
+        BreakdownRow { id, name, count } => {
+            let fields: Vec<str> = []
+            if !id.is_empty() {
+                fields.push("\"id\":${json_str(id)}")
+            }
+            fields.push("\"name\":${json_str(name)}")
+            fields.push("\"count\":$count")
+            json_obj(fields)
+        },
+    }
+}
+
+fn breakdown_json(move b: BreakdownOut) -> str {
+    match move b {
+        BreakdownOut { rows, more } => {
+            let items: Vec<str> = []
+            for row in move rows {
+                items.push(breakdown_row_json(move row))
+            }
+            let fields: Vec<str> = [
+                "\"rows\":${json_arr(items)}",
+                "\"more\":${json_bool(more)}",
+            ]
+            json_obj(fields)
+        },
+    }
+}
+
+pub fn stats_json(move out: StatsOut) -> str {
+    match move out {
+        StatsOut {
+            code, url, from, to, total, total_events, total_utc,
+            by_day, pages, more_pages, referrers, more_referrers,
+            breakdowns, previous,
+        } => {
+            let fields: Vec<str> = []
+            fields.push("\"code\":${json_str(code)}")
+            fields.push("\"url\":${json_str(url)}")
+            if !from.is_empty() { fields.push("\"from\":${json_str(from)}") }
+            if !to.is_empty() { fields.push("\"to\":${json_str(to)}") }
+            fields.push("\"total\":$total")
+            fields.push("\"total_events\":$total_events")
+            fields.push("\"total_utc\":$total_utc")
+            fields.push("\"by_day\":${day_stats_json(move by_day)}")
+            let page_items: Vec<str> = []
+            for p in move pages {
+                page_items.push(stats_page_json(move p))
+            }
+            fields.push("\"pages\":${json_arr(page_items)}")
+            fields.push("\"more_pages\":${json_bool(more_pages)}")
+            let ref_items: Vec<str> = []
+            for r in move referrers {
+                ref_items.push(ref_json(move r))
+            }
+            fields.push("\"referrers\":${json_arr(ref_items)}")
+            fields.push("\"more_referrers\":${json_bool(more_referrers)}")
+            if !breakdowns.is_empty() {
+                let entries: Vec<str> = []
+                for pair in move breakdowns {
+                    entries.push("${json_str(pair.0)}:${breakdown_json(move pair.1)}")
+                }
+                fields.push("\"breakdowns\":${json_obj(entries)}")
+            }
+            match move previous {
+                Option.Some(prev) => {
+                    match move prev {
+                        StatsPrevious { from: pfrom, to: pto, total: pt, total_events: pte, total_utc: ptu } => {
+                            let pfields: Vec<str> = [
+                                "\"from\":${json_str(pfrom)}",
+                                "\"to\":${json_str(pto)}",
+                                "\"total\":$pt",
+                                "\"total_events\":$pte",
+                                "\"total_utc\":$ptu",
+                            ]
+                            fields.push("\"previous\":${json_obj(pfields)}")
+                        },
+                    }
+                },
+                Option.None => (),
+            }
+            json_obj(fields)
+        },
+    }
+}
+
+/// Export result JSON. `csv` is included only for `--json` without `--out`;
+/// `path` only when `--out` is set.
+pub fn export_json(
+    id: i64,
+    code: str,
+    bytes: i64,
+    num_rows: Option<i64>,
+    last_hit_id: Option<i64>,
+    out_path: str,
+    csv: Option<str>,
+) -> str {
+    let fields: Vec<str> = []
+    fields.push("\"id\":$id")
+    fields.push("\"code\":${json_str(code)}")
+    fields.push("\"format\":\"csv\"")
+    fields.push("\"bytes\":$bytes")
+    match num_rows {
+        Option.Some(v) => fields.push("\"num_rows\":$v"),
+        Option.None => (),
+    }
+    match last_hit_id {
+        Option.Some(v) => fields.push("\"last_hit_id\":$v"),
+        Option.None => (),
+    }
+    if !out_path.is_empty() {
+        fields.push("\"path\":${json_str(out_path)}")
+    }
+    match csv {
+        Option.Some(text) => fields.push("\"csv\":${json_str(text)}"),
+        Option.None => (),
+    }
+    json_obj(fields)
+}
+
+// --- human-readable output ------------------------------------------------
+
+fn blank(s: str) -> str {
+    if s.is_empty() { "-" } else { s.clone() }
+}
+
+fn pad_left_num(n: i64, width: u64) -> str {
+    let text: str = "$n"
+    let out: str = ""
+    let pad: u64 = if text.len() < width { width - text.len() } else { 0u64 }
+    for _ in 0..pad {
+        out.push(" ")
+    }
+    out.push(text)
+    out
+}
+
+fn scheme_suffix(scheme: str) -> str {
+    if scheme.is_empty() { "" } else { "  ${safe_text(scheme)}" }
+}
+
+fn percent_suffix(count: i64, total_utc: i64) -> str {
+    if total_utc == 0i64 {
+        return ""
+    }
+    let pct: i64 = (count * 100i64 + total_utc / 2i64) / total_utc
+    "  $pct%"
+}
+
+pub fn sites_text(move rows: Vec<SiteRow>) -> str {
+    if rows.is_empty() {
+        return "no sites\n"
+    }
+    let out: str = ""
+    for row in move rows {
+        match move row {
+            SiteRow { id, code, cname: _, link_domain, dashboard } => {
+                out.push("$id  ")
+                out.push(safe_text(code))
+                out.push("  ")
+                out.push(safe_text(dashboard))
+                out.push("  ")
+                out.push(safe_text(link_domain))
+                out.push("\n")
+            },
+        }
+    }
+    out
+}
+
+pub fn site_detail_text(move r: SiteDetailRow) -> str {
+    match move r {
+        SiteDetailRow { id, parent, code, cname, link_domain, received_data, dashboard } => {
+            let parent_text: str = match parent {
+                Option.Some(p) => "$p",
+                Option.None => "-",
+            }
+            let cname_text: str = match move cname {
+                Option.Some(c) => if c.is_empty() { "-" } else { safe_text(c) },
+                Option.None => "-",
+            }
+            let out: str = ""
+            out.push("id: $id\n")
+            out.push("code: ${safe_text(code)}\n")
+            out.push("dashboard: ${safe_text(dashboard)}\n")
+            out.push("link_domain: ${safe_text(link_domain)}\n")
+            out.push("parent: $parent_text\n")
+            out.push("cname: $cname_text\n")
+            out.push("received_data: ${json_bool(received_data)}\n")
+            out
+        },
+    }
+}
+
+pub fn site_create_text(move r: SiteRow) -> str {
+    match move r {
+        SiteRow { id: _, code, cname: _, link_domain: _, dashboard } => {
+            "created ${safe_text(code)}\ndashboard: ${safe_text(dashboard)}\n"
+        },
+    }
+}
+
+pub fn paths_text(move rows: Vec<SitePath>) -> str {
+    if rows.is_empty() {
+        return "no paths\n"
+    }
+    let out: str = ""
+    for p in move rows {
+        match move p {
+            SitePath { id, path, title, event } => {
+                out.push("$id  ")
+                out.push(safe_text(path))
+                if !title.is_empty() {
+                    out.push("  ")
+                    out.push(safe_text(title))
+                }
+                if event {
+                    out.push("  (event)")
+                }
+                out.push("\n")
+            },
+        }
+    }
+    out
+}
+
+pub fn whoami_text(name: str, sites: Vec<i64>, permissions: u64) -> str {
+    let out: str = ""
+    out.push("name: ${safe_text(name)}\n")
+    if sites.is_empty() {
+        out.push("sites:\n")
+    } else {
+        out.push("sites: ")
+        for i in 0..sites.len() {
+            if i > 0u64 { out.push(", ") }
+            out.push("${sites[i]}")
+        }
+        out.push("\n")
+    }
+    for entry in permission_entries(permissions) {
+        out.push(entry.0)
+        out.push("\n")
+    }
+    out
+}
+
+pub fn stats_text(
+    move out: StatsOut,
+    with_pages: Vec<str>,
+    all: bool,
+) -> str {
+    match move out {
+        StatsOut {
+            code, url, from, to, total, total_events, total_utc,
+            by_day, pages, more_pages, referrers, more_referrers,
+            breakdowns, previous,
+        } => {
+            let w: str = ""
+            w.push("$code  $url\n")
+            if !from.is_empty() || !to.is_empty() {
+                w.push("${blank(from)} .. ${blank(to)}\n")
+            }
+            w.push("visitors: $total\n")
+            w.push("events: $total_events\n")
+            w.push("utc visitors: $total_utc\n")
+            match previous {
+                Option.Some(prev) => {
+                    match prev {
+                        StatsPrevious { from: pf, to: pt, total: ptotal, total_events: pe, total_utc: ptu } => {
+                            w.push("previous $pf .. $pt\n")
+                            w.push("previous visitors: $ptotal\n")
+                            w.push("previous events: $pe\n")
+                            w.push("previous utc visitors: $ptu\n")
+                        },
+                    }
+                },
+                Option.None => (),
+            }
+            for d in move by_day {
+                match d {
+                    DayStat { day, daily, .. } => {
+                        w.push("${safe_text(day)}  $daily\n")
+                    },
+                }
+            }
+            w.push("\npages\n")
+            if pages.is_empty() {
+                w.push("  (none)\n")
+            }
+            for p in move pages {
+                match p {
+                    StatsPageOut { count, path, event, title, .. } => {
+                        let label: str = safe_text(path)
+                        if !title.is_empty() {
+                            label.push("  ")
+                            label.push(safe_text(title))
+                        }
+                        if event {
+                            label.push("  (event)")
+                        }
+                        w.push("  ${pad_left_num(count, 7u64)}  $label\n")
+                    },
+                }
+            }
+            if more_pages && !all {
+                w.push("  more pages exist; raise --top\n")
+            }
+            w.push("\nreferrers\n")
+            if referrers.is_empty() {
+                w.push("  (none)\n")
+            }
+            for r in move referrers {
+                match r {
+                    Ref { name, count, ref_scheme } => {
+                        w.push("  ${pad_left_num(count, 7u64)}  ${safe_text(name)}${scheme_suffix(ref_scheme)}\n")
+                    },
+                }
+            }
+            if more_referrers && !all {
+                w.push("  more referrers exist; raise --top\n")
+            }
+            for pair in move breakdowns {
+                let page: str = pair.0
+                let b: BreakdownOut = move pair.1
+                w.push("\n$page\n")
+                match b {
+                    BreakdownOut { rows, more } => {
+                        if rows.is_empty() {
+                            w.push("  (none)\n")
+                        }
+                        for row in move rows {
+                            match row {
+                                BreakdownRow { id, name, count } => {
+                                    let label: str = safe_text(name)
+                                    if label.is_empty() {
+                                        label = safe_text(id)
+                                    }
+                                    w.push("  ${pad_left_num(count, 7u64)}  $label${percent_suffix(count, total_utc)}\n")
+                                },
+                            }
+                        }
+                        if more && !all {
+                            w.push("  more $page exist; raise --top\n")
+                        }
+                    },
+                }
+            }
+            // `with_pages` is intentionally reflected only through breakdowns order.
+            let _ = with_pages.len()
+            w
+        },
+    }
+}

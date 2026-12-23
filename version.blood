@@ -1,0 +1,27 @@
+/// Version reporting: `--version` and the `User-Agent` use the value baked
+/// in by `scripts/build.ts`. A plain local `blood run`/`blood build` prints
+/// the fallback `MAJOR.MINOR.0+unknown`, matching the old Go client's
+/// unstamped fallback.
+namespace gcli
+
+pub const BASELINE_MAJOR_MINOR: str = "0.1"
+pub const STARTING_PATCH: i64 = 1
+pub const BASELINE_COMMIT: str = "0eba6e745b51fafeef80d7ea02105140d49cd04f"
+
+pub fn fallback_version() -> str {
+    let out: str = BASELINE_MAJOR_MINOR.clone()
+    out.push(".0+unknown")
+    out
+}
+
+pub fn version_string() -> str {
+    if BAKED_VERSION.len() > 0u64 {
+        BAKED_VERSION.clone()
+    } else {
+        fallback_version()
+    }
+}
+
+pub fn user_agent() -> str {
+    "gcli/${version_string()}"
+}

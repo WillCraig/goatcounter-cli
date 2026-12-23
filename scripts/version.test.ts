@@ -18,6 +18,7 @@ import {
   resolveHeadVersion,
   resolveLandingVersion,
   resolveVersion,
+  versionSource,
 } from "./version";
 import { decideTagAction, gitIdentityToSet } from "./tag";
 
@@ -289,18 +290,18 @@ describe("tag idempotency", () => {
 describe("built product parity", () => {
   const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 
-  // A cold Go build cache on CI takes a while; bun's default test
-  // timeout is 5s, so allow 120s.
+  // A first Blood build compiles the standard library store; bear with it.
   it("a binary built with the computed version prints it from --version", () => {
     const dir = mkdtempSync(join(tmpdir(), "gcli-build-"));
     try {
       const version = execSync("bun scripts/version.ts", { encoding: "utf8", cwd: repoRoot }).trim();
       expect(isValidVersion(version)).toBe(true);
       const out = join(dir, process.platform === "win32" ? "gcli.exe" : "gcli");
-      execSync(
-        `go build -trimpath -ldflags "-s -w -X github.com/WillCraig/goatcounter-cli/internal/cli.Version=${version}" -o ${out} ./cmd/gcli`,
-        { encoding: "utf8", cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"] },
-      );
+      execSync(`bun scripts/build.ts -o ${out}`, {
+        encoding: "utf8",
+        cwd: repoRoot,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
       const printed = execSync(`${out} --version`, { encoding: "utf8" }).trim();
       expect(printed).toBe(version);
     } finally {
@@ -308,9 +309,16 @@ describe("built product parity", () => {
     }
   }, 120000);
 
-  it("a plain go build without git history falls back instead of crashing", () => {
-    // The fallback (0.1.0+unknown) is exercised in the Go test suite
-    // (TestVersionFrom) because it must not depend on git.
+  it("the version source emits a baked Blood constant", () => {
+    const source = versionSource("0.1.12");
+    expect(source).toContain("namespace gcli");
+    expect(source).toContain('pub const BAKED_VERSION: str = "0.1.12"');
+    expect(() => versionSource("0.1")).toThrow();
+  });
+
+  it("a plain build without a baked version falls back", () => {
+    // fallback_version() in version.blood is exercised by the Blood tests;
+    // this checks the checked-in baseline stays the 0.1 line.
     expect(readBaseline().majorMinor).toBe("0.1");
   });
 });
