@@ -1,0 +1,274 @@
+/// `gcli` entry point and command dispatch.
+namespace gcli
+
+pub fn exit_code(f: Fault) -> u8 {
+    match f {
+        Fault.Usage { .. } => 2u8,
+        Fault.Auth { .. } => 3u8,
+        Fault.Api { status, .. } => {
+            if status == 401u16 || status == 403u16 {
+                3u8
+            } else {
+                1u8
+            }
+        },
+    }
+}
+
+pub fn redact(msg: str, token: str) -> str {
+    if token.len() < 8u64 || msg.is_empty() {
+        return msg.clone()
+    }
+    std.text.replace(msg, token, "[redacted]")
+}
+
+pub fn report_fault(as_json: bool, token: str, f: Fault) -> u8 needs { std.sys.Stdio } {
+    let code: u8 = exit_code(f)
+    let raw: str = match f {
+        Fault.Usage { msg } => msg.clone(),
+        Fault.Auth { msg } => msg.clone(),
+        Fault.Api { msg, .. } => msg.clone(),
+    }
+    let msg: str = redact(raw, token)
+    if as_json {
+        emit_fail_json(msg, code)
+    } else {
+        std.sys.Stdio.eprintln("gcli: $msg")
+        if code == 2u8 {
+            std.sys.Stdio.eprintln("Run gcli --help for usage.")
+        }
+    }
+    code
+}
+
+fn try_text(s: str) -> Option<Fault> needs { std.sys.Stdio } {
+    try {
+        write_out(s)?
+        Option<Fault>.None
+    } catch {
+        f => Option.Some(f),
+    }
+}
+
+pub fn run(args: [str]) -> u8 needs {
+    http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio,
+} {
+    let opts: Options = Options { top: 10i64 }
+    let parsed: Option<Fault> = parse_into(args, mut opts)
+    if parsed is .Some(f) {
+        return report_fault(opts.json, "", f)
+    }
+    if opts.help {
+        if try_text(USAGE_TEXT) is .Some(f) {
+            return report_fault(opts.json, "", f)
+        }
+        return 0u8
+    }
+    if opts.version {
+        if try_text("${version_string()}\n") is .Some(f) {
+            return report_fault(opts.json, "", f)
+        }
+        return 0u8
+    }
+
+    let token: str = ""
+    if opts.command == "snippet" {
+        if opts.url.is_empty() {
+            let (cfg, cfg_err) = config_load_snippet()
+            match cfg_err {
+                Option.Some(e) => {
+                    let f: Fault = config_fault(e)
+                    return report_fault(opts.json, "", f)
+                },
+                Option.None => (),
+            }
+            opts.config_url = cfg.url
+            token = cfg.token
+        }
+        let cmd_fault: Option<Fault> = try {
+            cmd_snippet(opts)?
+            Option<Fault>.None
+        } catch {
+            f => Option.Some(f),
+        }
+        match cmd_fault {
+            Option.Some(f) => return report_fault(opts.json, token, f),
+            Option.None => (),
+        }
+        return 0u8
+    }
+
+    let (cfg, cfg_err) = config_load()
+    match cfg_err {
+        Option.Some(e) => {
+            let f: Fault = config_fault(e)
+            return report_fault(opts.json, "", f)
+        },
+        Option.None => (),
+    }
+    opts.config_url = cfg.url
+    token = cfg.token
+    if token.is_empty() {
+        let f: Fault = fault_auth("no API token; set GOATCOUNTER_TOKEN or token= in ${cfg.path} (mode 0600)")
+        return report_fault(opts.json, token, f)
+    }
+
+    let cmd_fault: Option<Fault> = try {
+        if opts.command == "sites" {
+            cmd_sites(opts, token)?
+        } else if opts.command == "whoami" {
+            cmd_whoami(opts, token)?
+        } else if opts.command == "site" {
+            if opts.args[0] == "create" {
+                cmd_site_create(opts, token)?
+            } else if opts.args[0] == "get" {
+                cmd_site_get(opts, token)?
+            } else {
+                cmd_site_update(opts, token)?
+            }
+        } else if opts.command == "paths" {
+            cmd_paths(opts, token)?
+        } else if opts.command == "stats" {
+            cmd_stats(opts, token)?
+        } else if opts.command == "export" {
+            cmd_export(opts, token)?
+        }
+        Option<Fault>.None
+    } catch {
+        f => Option.Some(f),
+    }
+    match cmd_fault {
+        Option.Some(f) => return report_fault(opts.json, token, f),
+        Option.None => (),
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let args = std.os.args()
+        run(args)
+    }
+}
+
+pub const USAGE_TEXT: str = r#"gcli is a GoatCounter API client.
+
+Usage:
+  gcli [--json] [--url URL] <command> [arguments]
+
+Commands:
+  sites
+      List sites on the account. Requires --url or url= in the config file,
+      because the API is served by an existing site (or a self-hosted origin).
+
+  whoami
+      Show the API token's name, the site ids on that token, and its
+      permissions. Requires --url or url= in the config file, same as sites.
+      Does not print the account email.
+
+  site create <code> [--link-domain URL]
+      Create a site by sending PUT /api/v0/sites to the configured origin.
+      On goatcounter.com, <code> becomes <code>.goatcounter.com.
+      On a self-hosted instance, the same command creates the site on the
+      origin from --url or url=.
+      --link-domain is the site you are tracking, for example https://example.com.
+
+  site get <id> [--json] [--url URL]
+      Read one site by sending GET /api/v0/sites/<id> to the configured
+      origin. Text prints id, code, dashboard, link_domain, parent, cname,
+      and received_data. JSON is {"site": {...}} with those fields.
+      parent and cname are null when the API does not set them.
+      Requires --url or url= in the config file; there is no goatcounter.com
+      fallback.
+
+  site update <id> --link-domain URL [--json] [--url URL]
+      Update one site's link_domain by sending PATCH /api/v0/sites/<id>
+      with a JSON body containing only link_domain. It never uses POST or
+      PUT, which replace the site and blank omitted fields. --link-domain
+      is required and must be an http or https URL. Output matches
+      site get. Requires --url or url= in the config file.
+
+  snippet <code>
+      Print the count.js script tag. No token and no network call.
+      On goatcounter.com the script is loaded from gc.zgo.at.
+      With a self-hosted --url, the script is loaded from that origin.
+      --url does not read the config file. Without --url, a missing file,
+      an unset HOME or APPDATA, or a file readable by group or other uses
+      https://<code>.goatcounter.com. A mode-0600 file still supplies url=.
+
+  paths <code> [--after ID] [--json] [--url URL]
+      List paths from GET /api/v0/paths, one page at a time.
+      Each call uses limit 200; --after starts at a positive path id and is
+      omitted on the first call without it. While the API returns more, the
+      next call sends after set to the last returned path id, up to 100
+      requests. A page with no rows stops. Text prints id, path, title when
+      non-empty, and (event) for events, or "no paths" when the list is empty. JSON is
+      {"paths":[{"id":...,"path":...,"title":...,"event":...}],"more":bool};
+      more is true only when the 100-request cap left rows unread.
+
+  stats <code> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--top N] [--all] [--path PATH] [--with LIST] [--previous]
+      Total visitors, the daily series, top pages, and top referrers.
+      Dates are inclusive UTC days. Omitted dates use the API default
+      (about the last 7 days). --previous requires both --from and --to,
+      fetches one extra total for the equal-length window just before
+      --from, and prints or returns those totals as the previous window.
+      --top is 1 to 100 and defaults to 10.
+      --all repeats a call until every row is collected, or 100 pages.
+      It cannot be combined with --top. Hits are paged with exclude_paths.
+      Breakdowns and path referrers are paged with offset. sizes is not paged.
+      Text prints visitors, events, utc visitors, and one day and daily
+      count per line. Hourly counts are included in JSON only.
+      --path limits the totals, pages, breakdowns, and referrers to one
+      path. The value has to match the path field this command prints.
+      Referrers are then that path's referrers, not the site-wide list.
+      --with is a comma-separated list of browsers, systems, locations,
+      languages, sizes, and campaigns. toprefs is already the referrers
+      section. sizes is printed as the buckets the API returns.
+
+  export <code> [--out FILE] [--id N] [--start-from-hit-id N]
+      Start a CSV export, wait until it is ready, and download it.
+      --id resumes export N and does not start another one.
+      --start-from-hit-id posts start_from_hit_id so the file continues
+      after that hit. It cannot be combined with --id.
+      Without --out the CSV is written to stdout. With --out the bytes are
+      written to a temporary file in the same directory and renamed into
+      place when the download finishes. The file mode is 0600.
+      If the export is still running after 5 minutes, the error includes
+      gcli export <code> --id N. A deleted file is not replaced with a new
+      export. JSON includes last_hit_id when the API sends it.
+      GoatCounter allows a new export about once an hour, keeps the file
+      for about 24 hours, and only stores individual pageviews when that
+      setting is enabled.
+
+Global flags:
+  --json    Print one JSON document on stdout. Errors are JSON on stderr.
+  --url     API origin. Use this for a self-hosted GoatCounter, or pass an
+            existing https://<code>.goatcounter.com when listing or creating sites.
+            A trailing /api/v0 is accepted and removed.
+  --help    Show this text.
+  --version Print the version.
+
+The API token is GOATCOUNTER_TOKEN, or token= in the config file:
+  ~/.config/goatcounter/config
+  %APPDATA%\goatcounter\config
+The file must be mode 0600 on Unix. Optional url= in that file is used when
+--url is not set. snippet does not fail on a missing file, an unset HOME or
+APPDATA, or a loose mode: it uses https://<code>.goatcounter.com, and --url
+skips the file. Do not put the token in arguments, URLs, or the command line.
+
+Host selection:
+  --url, then url= in the config file, then https://<code>.goatcounter.com.
+  On goatcounter.com with more than one site, leave url unset and pass --url
+  only for "sites", "site create", "site get", "site update", and "whoami". A config url is for a self-hosted origin
+  or a single site you always call.
+
+Exit codes:
+  0  success
+  1  the API request failed, or the network failed
+  2  the command line is wrong
+  3  no token, the config file is readable by others, or the API returned 401 or 403
+"#

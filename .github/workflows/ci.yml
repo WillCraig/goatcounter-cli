@@ -7,44 +7,55 @@ on:
 permissions:
   contents: read
 
+env:
+  BLOOD_VERSION: "0.0.19"
+
 jobs:
-  test:
-    name: vet and test
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  linux:
+    name: check, test and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
+
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-      - run: go vet ./...
-      - run: go test ./...
-      - run: bun test
-      - name: Check version
+
+      - name: Install Linux build dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends clang
+
+      - name: Install Blood
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check
+        run: blood check
+
+      - name: Lint
+        run: blood lint
+
+      - name: Test
+        run: blood test
+
+      - name: Build
+        run: bun scripts/build.ts -o gcli
+
+      - name: Version script tests
+        run: bun test scripts/version.test.ts
+
+      - name: Check version and built binary
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
           PR_BODY: ${{ github.event.pull_request.body || '' }}
           BASE_REF: ${{ github.event.pull_request.base.ref && format('origin/{0}', github.event.pull_request.base.ref) || 'origin/main' }}
-        run: bun scripts/version.ts --check
-      - name: Check built binary reports the computed version
-        shell: bash
-        run: |
-          VERSION=$(bun scripts/version.ts)
-          go build -trimpath -ldflags "-s -w -X github.com/WillCraig/goatcounter-cli/internal/cli.Version=${VERSION}" -o gcli-check ./cmd/gcli
-          PRINTED=$("./gcli-check" --version)
-          if [ "$PRINTED" != "$VERSION" ]; then
-            echo "Built binary reports $PRINTED, computed version is $VERSION" >&2
-            exit 1
-          fi
+        run: bun scripts/version.ts --check --check-built
 
   tag:
     # Creates vX.Y.Z on every push to main (see AGENTS.md "Versioning
@@ -52,7 +63,7 @@ jobs:
     # GITHUB_TOKEN does not start push:tags workflows, so the release
     # workflow stays manually dispatched (see release.yml).
     name: tag
-    needs: test
+    needs: linux
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

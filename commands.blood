@@ -1,0 +1,634 @@
+/// Command implementations for `gcli`.
+namespace gcli
+
+const STATS_ALL_LIMIT: i64 = 100i64
+const STATS_MAX_PAGES: u64 = 100u64
+const PATHS_LIMIT: i64 = 200i64
+const EXPORT_TIMEOUT_NS: u64 = 300_000_000_000u64
+const EXPORT_POLL_NS: i64 = 1_000_000_000i64
+const EXPORT_STREAM_LIMIT_NOTE: str = "5m0s"
+
+fn site_row_from(base: str, move s: Site) -> SiteRow {
+    match move s {
+        Site { id, parent: _, code, cname, link_domain, received_data: _ } => {
+            let dash: str = dashboard_url(base, code, cname.clone())
+            SiteRow { id, code, cname, link_domain, dashboard: dash }
+        },
+    }
+}
+
+fn site_detail_row_from(base: str, move s: Site) -> SiteDetailRow {
+    match move s {
+        Site { id, parent, code, cname, link_domain, received_data } => {
+            let dash: str = dashboard_url(base, code, cname.clone())
+            SiteDetailRow { id, parent, code, cname, link_domain, received_data, dashboard: dash }
+        },
+    }
+}
+
+fn days_of(move list: Option<Vec<DayStat>>) -> Vec<DayStat> {
+    match move list {
+        Option.Some(v) => v,
+        Option.None => [],
+    }
+}
+
+fn hits_of(move list: Option<Vec<Hit>>) -> Vec<Hit> {
+    match move list {
+        Option.Some(v) => v,
+        Option.None => [],
+    }
+}
+
+fn refs_of(move list: Option<Vec<Ref>>) -> Vec<Ref> {
+    match move list {
+        Option.Some(v) => v,
+        Option.None => [],
+    }
+}
+
+fn paths_of(move list: Option<Vec<SitePath>>) -> Vec<SitePath> {
+    match move list {
+        Option.Some(v) => v,
+        Option.None => [],
+    }
+}
+
+// --- sites / whoami / site ------------------------------------------------
+
+pub fn cmd_sites(opts: Options, token: str) -> () needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { Fault } {
+    let base: str = resolve_base("", opts)?
+    let sites: Vec<Site> = api_list_sites(base, token)?
+    let rows: Vec<SiteRow> = []
+    for s in move sites {
+        rows.push(site_row_from(base, move s))
+    }
+    if opts.json {
+        emit_json(sites_json(move rows))?
+    } else {
+        write_out(sites_text(move rows))?
+    }
+}
+
+pub fn cmd_whoami(opts: Options, token: str) -> () needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { Fault } {
+    let base: str = resolve_base("", opts)?
+    let info: TokenInfo = api_me(base, token)?
+    match move info {
+        TokenInfo { name, permissions, sites } => {
+            let site_list: Vec<i64> = match sites {
+                Option.Some(v) => v,
+                Option.None => [],
+            }
+            if opts.json {
+                emit_json(whoami_json(name, site_list, permissions))?
+            } else {
+                write_out(whoami_text(name, site_list, permissions))?
+            }
+        },
+    }
+}
+
+pub fn cmd_site_create(opts: Options, token: str) -> () needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { Fault } {
+    let code: str = opts.args[1].clone()
+    let base: str = resolve_base("", opts)?
+    let site: Site = api_create_site(base, token, code, opts.link_domain)?
+    let mut_site: Site = site
+    if mut_site.code.is_empty() {
+        mut_site.code = code.clone()
+    }
+    let row: SiteRow = site_row_from(base, move mut_site)
+    if opts.json {
+        emit_json(site_create_json(move row))?
+    } else {
+        write_out(site_create_text(move row))?
+    }
+}
+
+pub fn cmd_site_get(opts: Options, token: str) -> () needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { Fault } {
+    let id: i64 = parse_site_id(opts.args[1])?
+    let base: str = resolve_base("", opts)?
+    let site: Site = api_get_site(base, token, id)?
+    let row: SiteDetailRow = site_detail_row_from(base, move site)
+    if opts.json {
+        emit_json(site_detail_json(move row))?
+    } else {
+        write_out(site_detail_text(move row))?
+    }
+}
+
+pub fn cmd_site_update(opts: Options, token: str) -> () needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { Fault } {
+    let id: i64 = parse_site_id(opts.args[1])?
+    let base: str = resolve_base("", opts)?
+    let site: Site = api_update_site(base, token, id, opts.link_domain)?
+    let row: SiteDetailRow = site_detail_row_from(base, move site)
+    if opts.json {
+        emit_json(site_detail_json(move row))?
+    } else {
+        write_out(site_detail_text(move row))?
+    }
+}
+
+pub fn cmd_snippet(opts: Options) -> () needs { std.sys.Stdio } fails { Fault } {
+    let code: str = opts.args[0].clone()
+    let base: str = resolve_base(code, opts)?
+    let (script, count_url): (str, str) = snippet_for(base)?
+    if opts.json {
+        emit_json(snippet_json(code, count_url, script))?
+    } else {
+        write_out("$script\n")?
+    }
+}
+
+// --- paths ---------------------------------------------------------------
+
+pub fn cmd_paths(opts: Options, token: str) -> () needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { Fault } {
+    let code: str = opts.args[0].clone()
+    let base: str = resolve_base(code, opts)?
+    let rows: Vec<SitePath> = []
+    let more: bool = false
+    let after: i64 = opts.after
+    let page: u64 = 0u64
+    while page < STATS_MAX_PAGES {
+        let got: PathsPage = api_paths(base, token, PATHS_LIMIT, after)?
+        let page_more: bool = got.more
+        let page_paths: Vec<SitePath> = paths_of(got.paths)
+        let count: u64 = page_paths.len()
+        let last_id: i64 = if count > 0u64 { page_paths[count - 1u64].id } else { 0i64 }
+        for p in move page_paths {
+            rows.push(move p)
+        }
+        if !page_more || count == 0u64 {
+            break
+        }
+        if page == STATS_MAX_PAGES - 1u64 {
+            more = true
+            break
+        }
+        after = last_id
+        page += 1u64
+    }
+    if opts.json {
+        emit_json(paths_json(move rows, more))?
+    } else {
+        write_out(paths_text(move rows))?
+    }
+}
+
+// --- stats ---------------------------------------------------------------
+
+fn map_hits_error(move f: Fault, excluded: u64) -> Fault {
+    match f {
+        Fault.Api { status, .. } => {
+            if status == 414u16 {
+                return fault_api("stats --all: exclude_paths query ($excluded path ids) exceeded the server/proxy request-line limit (HTTP 414); use --top, a narrower date range, or raise the proxy limit", 0u16)
+            }
+            f
+        },
+        _ => f,
+    }
+}
+
+pub struct HitsCollected {
+    pub hits: Vec<Hit> = []
+    pub more: bool = false
+}
+
+fn stats_limit(opts: Options) -> i64 {
+    if opts.all { STATS_ALL_LIMIT } else { opts.top }
+}
+
+fn collect_hits(
+    base: str,
+    token: str,
+    start: str,
+    end: str,
+    opts: Options,
+) -> HitsCollected needs { http.Client, std.sys.Clock } fails { Fault } {
+    let limit: i64 = stats_limit(opts)
+    if !opts.all {
+        let page: HitsPage = api_hits(base, token, start, end, limit, opts.path, [])?
+        return HitsCollected { hits: hits_of(page.hits), more: page.more }
+    }
+    let rows: Vec<Hit> = []
+    let exclude: Vec<i64> = []
+    let more: bool = false
+    let page: u64 = 0u64
+    while page < STATS_MAX_PAGES {
+        let got: HitsPage = try {
+            api_hits(base, token, start, end, limit, opts.path, exclude)?
+        } catch {
+            f => fail map_hits_error(move f, exclude.len())
+        }
+        more = got.more
+        let page_hits: Vec<Hit> = hits_of(got.hits)
+        let count: u64 = page_hits.len()
+        if !got.more || page == STATS_MAX_PAGES - 1u64 {
+            for h in move page_hits {
+                rows.push(move h)
+            }
+            break
+        }
+        for i in 0..count {
+            if page_hits[i].path_id != 0i64 {
+                exclude.push(page_hits[i].path_id)
+            }
+        }
+        for h in move page_hits {
+            rows.push(move h)
+        }
+        page += 1u64
+    }
+    HitsCollected { hits: rows, more }
+}
+
+fn fetch_refs_page(
+    base: str,
+    token: str,
+    start: str,
+    end: str,
+    opts: Options,
+    path_id: i64,
+    limit: i64,
+    offset: i64,
+) -> RefsPage needs { http.Client, std.sys.Clock } fails { Fault } {
+    if !opts.path.is_empty() {
+        if path_id == 0i64 {
+            return RefsPage { stats: Option.Some([]), more: false }
+        }
+        return api_path_refs(base, token, path_id, start, end, limit, offset)?
+    }
+    api_top_refs(base, token, start, end, limit, offset)?
+}
+
+pub struct RefsCollected {
+    pub refs: Vec<Ref> = []
+    pub more: bool = false
+}
+
+fn collect_refs(
+    base: str,
+    token: str,
+    start: str,
+    end: str,
+    opts: Options,
+    path_id: i64,
+) -> RefsCollected needs { http.Client, std.sys.Clock } fails { Fault } {
+    let limit: i64 = stats_limit(opts)
+    if !opts.all {
+        let got: RefsPage = fetch_refs_page(base, token, start, end, opts, path_id, limit, 0i64)?
+        let more: bool = got.more
+        return RefsCollected { refs: refs_of(move got.stats), more }
+    }
+    let rows: Vec<Ref> = []
+    let last_more: bool = false
+    let page: u64 = 0u64
+    while page < STATS_MAX_PAGES {
+        let offset: i64 = rows.len().to_i64()
+        let got: RefsPage = fetch_refs_page(base, token, start, end, opts, path_id, limit, offset)?
+        last_more = got.more
+        let page_refs: Vec<Ref> = refs_of(move got.stats)
+        for r in move page_refs {
+            rows.push(move r)
+        }
+        if !got.more || page == STATS_MAX_PAGES - 1u64 {
+            break
+        }
+        page += 1u64
+    }
+    RefsCollected { refs: rows, more: last_more }
+}
+
+fn breakdown_from(move got: StatPage) -> BreakdownOut {
+    let rows: Vec<BreakdownRow> = []
+    let more: bool = got.more
+    let list: Vec<HitStat> = match move got.stats {
+        Option.Some(v) => v,
+        Option.None => [],
+    }
+    for row in move list {
+        match move row {
+            HitStat { id, name, count } => {
+                rows.push(BreakdownRow { id, name, count })
+            },
+        }
+    }
+    BreakdownOut { rows, more }
+}
+
+fn collect_breakdown(
+    base: str,
+    token: str,
+    start: str,
+    end: str,
+    page_name: str,
+    opts: Options,
+) -> BreakdownOut needs { http.Client, std.sys.Clock } fails { Fault } {
+    let limit: i64 = stats_limit(opts)
+    if page_name == "sizes" || !opts.all {
+        let got: StatPage = api_stat_page(base, token, page_name, start, end, limit, 0i64, opts.path)?
+        return breakdown_from(got)
+    }
+    let rows: Vec<BreakdownRow> = []
+    let more: bool = false
+    let page: u64 = 0u64
+    while page < STATS_MAX_PAGES {
+        let offset: i64 = rows.len().to_i64()
+        let got: StatPage = api_stat_page(base, token, page_name, start, end, limit, offset, opts.path)?
+        more = got.more
+        let b: BreakdownOut = breakdown_from(got)
+        let b_more: bool = b.more
+        match move b {
+            BreakdownOut { rows: new_rows, more: _ } => {
+                for row in move new_rows {
+                    rows.push(move row)
+                }
+            },
+        }
+        if !b_more || page == STATS_MAX_PAGES - 1u64 {
+            break
+        }
+        page += 1u64
+    }
+    BreakdownOut { rows, more }
+}
+
+fn pages_from(move hits: Vec<Hit>) -> Vec<StatsPageOut> {
+    let pages: Vec<StatsPageOut> = []
+    for hit in move hits {
+        match move hit {
+            Hit { count, path_id, path, event, title, max, stats } => {
+                pages.push(StatsPageOut {
+                    count,
+                    path_id,
+                    path,
+                    event,
+                    title,
+                    max,
+                    by_day: days_of(stats),
+                })
+            },
+        }
+    }
+    pages
+}
+
+pub fn cmd_stats(opts: Options, token: str) -> () needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { Fault } {
+    let code: str = opts.args[0].clone()
+    let base: str = resolve_base(code, opts)?
+    let start: str = day(opts.from, false)?
+    let end: str = day(opts.to, true)?
+    let total: Total = api_total(base, token, start, end, opts.path)?
+    let previous: Option<StatsPrevious> = if opts.previous {
+        let (prev_start, prev_end): (str, str) = previous_range(opts.from, opts.to)?
+        let prev_total: Total = api_total(base, token, prev_start, prev_end, opts.path)?
+        Option.Some(StatsPrevious {
+            from: prev_start,
+            to: prev_end,
+            total: prev_total.total,
+            total_events: prev_total.total_events,
+            total_utc: prev_total.total_utc,
+        })
+    } else {
+        Option.None
+    }
+    let hits_got: HitsCollected = collect_hits(base, token, start, end, opts)?
+    let path_id: i64 = if hits_got.hits.is_empty() { 0i64 } else { hits_got.hits[0u64].path_id }
+    let refs_got: RefsCollected = collect_refs(base, token, start, end, opts, path_id)?
+    let breakdowns: Vec<(str, BreakdownOut)> = []
+    if !opts.with_pages.is_empty() {
+        for i in 0..opts.with_pages.len() {
+            let page_name: str = opts.with_pages[i].clone()
+            let got: BreakdownOut = collect_breakdown(base, token, start, end, page_name, opts)?
+            breakdowns.push((page_name, move got))
+        }
+    }
+    let total_fields = match move total {
+        Total { total, total_events, total_utc, stats } => (total, total_events, total_utc, days_of(stats)),
+    }
+    let out: StatsOut = StatsOut {
+        code,
+        url: base,
+        from: opts.from.clone(),
+        to: opts.to.clone(),
+        total: total_fields.0,
+        total_events: total_fields.1,
+        total_utc: total_fields.2,
+        by_day: total_fields.3,
+        pages: pages_from(move hits_got.hits),
+        more_pages: hits_got.more,
+        referrers: refs_got.refs,
+        more_referrers: refs_got.more,
+        breakdowns,
+        previous,
+    }
+    if opts.json {
+        emit_json(stats_json(move out))?
+    } else {
+        let text: str = stats_text(move out, opts.with_pages, opts.all)
+        write_out(text)?
+    }
+}
+
+// --- export --------------------------------------------------------------
+
+fn export_finished(at: Option<str>) -> bool {
+    match at {
+        Option.Some(raw) => {
+            let t: str = std.text.trim(raw)
+            !t.is_empty() && !std.text.eq_ignore_ascii_case(raw, "null")
+        },
+        Option.None => false,
+    }
+}
+
+fn export_failed(error_text: Option<str>) -> str {
+    match error_text {
+        Option.Some(raw) => std.text.trim(raw),
+        Option.None => "",
+    }
+}
+
+fn export_still_running(id: i64, code: str) -> Fault {
+    fault_api("export $id still running after $EXPORT_STREAM_LIMIT_NOTE; resume with: gcli export $code --id $id", 0u16)
+}
+
+fn io_to_fault(context: str, e: std.sys.IoError) -> Fault {
+    fault_api(io_error_text(context, e), 0u16)
+}
+
+fn create_export_temp(dir: str) -> (str, std.os.Fd) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let now: u64 = std.sys.Clock.now()
+    loop (attempt: u64 = 0u64) {
+        if attempt >= 1000u64 {
+            fail fault_api("could not create temporary export file", 0u16)
+        }
+        let leaf: str = ".gcli-export-${now}-${attempt}"
+        let candidate: str = std.path.join(dir, leaf)
+        let os_path: std.path.OsPath = std.path.OsPath.from_str(candidate)
+        let handle: std.os.Fd = try {
+            std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.ReadWriteCreateNew, 0o600u32)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .Exists {
+                    continue(attempt + 1u64)
+                }
+                let detail: str = kind.message()
+                fail fault_api("$candidate: $detail", 0u16)
+            },
+        }
+        return (candidate, handle)
+    }
+}
+
+fn write_export_file(path: str, bytes: [u8]) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let dir: str = try {
+        std.path.parent(path)?
+    } catch {
+        NotFound { .. } => ".",
+    }
+    let (tmp_path, handle): (str, std.os.Fd) = create_export_temp(dir)?
+    let write_fault: Option<Fault> = Option.None
+    try {
+        std.sys.Fs.write_all(handle, bytes)?
+    } catch {
+        e => write_fault = Option.Some(io_to_fault(tmp_path, e)),
+    }
+    try {
+        std.sys.Fs.close(handle)?
+    } catch {
+        e => {
+            if write_fault is .None {
+                write_fault = Option.Some(io_to_fault(tmp_path, e))
+            }
+        },
+    }
+    if write_fault is .Some(fault) {
+        let _ = try { std.sys.Fs.remove(tmp_path)? } catch { e => () }
+        fail fault
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, path)?
+    } catch {
+        e => {
+            let exists: bool = try { std.sys.Fs.exists(path)? } catch { e => false }
+            if exists {
+                try {
+                    std.sys.Fs.remove(path)?
+                    std.sys.Fs.rename(tmp_path, path)?
+                } catch {
+                    e2 => {
+                        let _ = try { std.sys.Fs.remove(tmp_path)? } catch { e => () }
+                        fail io_to_fault(path, e2)
+                    },
+                }
+            } else {
+                let _ = try { std.sys.Fs.remove(tmp_path)? } catch { e => () }
+                fail io_to_fault(tmp_path, e)
+            }
+        },
+    }
+    bytes.len().to_i64()
+}
+
+pub fn cmd_export(opts: Options, token: str) -> () needs {
+    http.Client, std.sys.Clock, std.sys.Stdio, std.sys.Fs,
+} fails { Fault } {
+    let code: str = opts.args[0].clone()
+    let base: str = resolve_base(code, opts)?
+    let deadline: u64 = std.sys.Clock.now() + EXPORT_TIMEOUT_NS
+    let exp: Export = if opts.export_id_set {
+        api_get_export(base, token, opts.export_id)?
+    } else {
+        api_start_export(base, token, opts.start_from_hit_id)?
+    }
+    let cur: Export = exp
+    if cur.id == 0i64 {
+        if !opts.export_id_set {
+            fail fault_api("export response did not include an id", 0u16)
+        }
+        cur.id = opts.export_id
+    }
+    if !opts.export_id_set && !opts.json {
+        std.sys.Stdio.eprintln("export ${cur.id} started")
+    }
+    let noted: bool = false
+    let polls: u64 = 0u64
+    while !export_finished(cur.finished_at.clone()) {
+        polls += 1u64
+        if polls > 305u64 {
+            fail export_still_running(cur.id, code)
+        }
+        let failed_msg: str = export_failed(cur.error.clone())
+        if !failed_msg.is_empty() {
+            fail fault_api("export ${cur.id}: $failed_msg", 0u16)
+        }
+        if std.sys.Clock.now() >= deadline {
+            fail export_still_running(cur.id, code)
+        }
+        if !opts.json && !noted {
+            std.sys.Stdio.eprintln("waiting for export ${cur.id}")
+            noted = true
+        }
+        std.sys.Clock.sleep(std.time.seconds(1i64))
+        let prev_id: i64 = cur.id
+        let got: Export = api_get_export(base, token, cur.id)?
+        cur = got
+        if cur.id == 0i64 {
+            cur.id = prev_id
+        }
+    }
+    let final_failed: str = export_failed(cur.error.clone())
+    if !final_failed.is_empty() {
+        fail fault_api("export ${cur.id}: $final_failed", 0u16)
+    }
+    let embed_cap: bool = opts.json && opts.out.is_empty()
+    let downloaded: Vec<u8> = []
+    let total_bytes: i64 = 0i64
+    let download_polls: u64 = 0u64
+    loop {
+        download_polls += 1u64
+        if download_polls > 305u64 {
+            fail export_still_running(cur.id, code)
+        }
+        let result: DownloadResult = api_download_export(base, token, cur.id, embed_cap)?
+        match move result {
+            DownloadResult.Pending => {
+                if std.sys.Clock.now() >= deadline {
+                    fail export_still_running(cur.id, code)
+                }
+                if !opts.json && !noted {
+                    std.sys.Stdio.eprintln("waiting for export ${cur.id}")
+                    noted = true
+                }
+                std.sys.Clock.sleep(std.time.seconds(1i64))
+            },
+            DownloadResult.Csv { bytes } => {
+                total_bytes = bytes.len().to_i64()
+                downloaded = bytes
+                break
+            },
+        }
+    }
+    let num_rows: Option<i64> = cur.num_rows
+    let last_hit_id: Option<i64> = cur.last_hit_id
+    if !opts.out.is_empty() {
+        let written: i64 = write_export_file(opts.out, downloaded.view_of())?
+        total_bytes = written
+        if opts.json {
+            let doc: str = export_json(cur.id, code, total_bytes, num_rows, last_hit_id, opts.out, Option.None)
+            emit_json(doc)?
+        } else {
+            write_out("${opts.out}\n")?
+            std.sys.Stdio.eprintln("wrote $total_bytes bytes to ${opts.out}")
+        }
+        return ()
+    }
+    if opts.json {
+        let csv_text: str = std.text.from_utf8_lossy(downloaded.view_of())
+        let doc: str = export_json(cur.id, code, total_bytes, num_rows, last_hit_id, "", Option.Some(csv_text))
+        emit_json(doc)?
+        return ()
+    }
+    write_bytes_out(downloaded.view_of())?
+    std.sys.Stdio.eprintln("wrote $total_bytes bytes")
+}

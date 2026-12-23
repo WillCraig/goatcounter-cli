@@ -1,0 +1,197 @@
+namespace gcli
+
+fn route_text(method: http.Method, path: str, status: u16, body: str) -> http.StubRoute {
+    http.StubRoute.text(method, http.StubMatch.Exact { path: path.clone() }, status, body)
+}
+
+test "sites text json and auth" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(route_text(
+        http.Method.Get,
+        "/api/v0/sites",
+        200u16,
+        "{\"sites\":[{\"id\":1,\"parent\":null,\"code\":\"fixture-site\",\"cname\":null,\"link_domain\":\"https://fixture.example\",\"received_data\":true},{\"id\":2,\"parent\":1,\"code\":\"fixture-blog\",\"cname\":\"stats.fixture.example\",\"link_domain\":\"https://blog.fixture.example\",\"received_data\":false}]}",
+    ))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok-sites")
+        assert run(["--url", "https://api.example.com", "sites"]) == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "1  fixture-site  https://api.example.com  https://fixture.example\n2  fixture-blog  https://stats.fixture.example  https://blog.fixture.example\n"
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].method is http.Method.Get
+        assert head_is(reqs, 0u64, "Authorization", "Bearer tok-sites")
+        assert head_is(reqs, 0u64, "User-Agent", "gcli/${version_string()}")
+        assert !reqs[0].url.contains("tok-sites")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["--json", "--url", "https://stats.example.com", "sites"]) == 0u8
+        let doc: str = std.sys.Stdio.Capture.stdout_text()?
+        assert doc.contains("\"code\": \"fixture-site\"")
+        assert doc.contains("\"cname\": null")
+        assert doc.contains("\"dashboard\": \"https://stats.example.com\"")
+    }
+}
+
+fn head_is(reqs: Vec<http.ClientRequest>, idx: u64, name: str, want: str) -> bool {
+    if idx >= reqs.len() { return false }
+    match reqs[idx].headers.get(name) {
+        Option.Some(v) => v == want,
+        Option.None => false,
+    }
+}
+
+test "whoami permissions and sites" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(route_text(
+        http.Method.Get,
+        "/api/v0/me",
+        200u16,
+        "{\"token\":{\"name\":\"fixture-token\",\"permissions\":126,\"sites\":[1,2]},\"user\":{\"id\":10,\"email\":\"fixture@example.invalid\"}}",
+    ))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://api.example.com", "whoami"]) == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "name: fixture-token\nsites: 1, 2\ncount\nexport\nsite-read\nsite-create\nsite-update\nstats\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["--json", "--url", "https://api.example.com", "whoami"]) == 0u8
+        let doc: str = std.sys.Stdio.Capture.stdout_text()?
+        assert doc.contains("\"name\": \"fixture-token\"")
+        assert doc.contains("\"sites\": [\n    1,\n    2\n  ]")
+        assert doc.contains("\"permissions\": [\n    \"count\"")
+        assert !doc.contains("fixture@example.invalid")
+    }
+}
+
+test "site get text and json" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(route_text(
+        http.Method.Get,
+        "/api/v0/sites/2",
+        200u16,
+        "{\"id\":2,\"parent\":1,\"code\":\"fixture-blog\",\"cname\":\"stats.fixture.example\",\"link_domain\":\"https://blog.fixture.example\",\"received_data\":true,\"created_at\":\"2026-01-01T00:00:00Z\"}",
+    ))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://stats.example.com", "site", "get", "2"]) == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "id: 2\ncode: fixture-blog\ndashboard: https://stats.fixture.example\nlink_domain: https://blog.fixture.example\nparent: 1\ncname: stats.fixture.example\nreceived_data: true\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["--json", "--url", "https://stats.example.com", "site", "get", "2"]) == 0u8
+        let doc: str = std.sys.Stdio.Capture.stdout_text()?
+        assert doc.contains("\"parent\": 1")
+        assert doc.contains("\"received_data\": true")
+        assert doc.contains("\"dashboard\": \"https://stats.fixture.example\"")
+    }
+}
+
+test "site get null and absent fields" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(route_text(
+        http.Method.Get,
+        "/api/v0/sites/3",
+        200u16,
+        "{\"id\":3,\"code\":\"solo\",\"link_domain\":\"https://solo.example\"}",
+    ))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://stats.example.com", "site", "get", "3"]) == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("dashboard: https://stats.example.com\n")
+        assert out.contains("parent: -\n")
+        assert out.contains("cname: -\n")
+        assert out.contains("received_data: false\n")
+    }
+}
+
+test "site update patches only link_domain" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(route_text(
+        http.Method.Patch,
+        "/api/v0/sites/7",
+        200u16,
+        "{\"id\":7,\"parent\":null,\"code\":\"blog\",\"cname\":null,\"link_domain\":\"https://new.example/path\",\"received_data\":false}",
+    ))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://stats.example.com", "site", "update", "7", "--link-domain", "https://new.example/path"]) == 0u8
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].method is http.Method.Patch
+        match reqs[0].body {
+            http.ClientBody.Json { data } => {
+                assert data.contains("\"link_domain\":\"https://new.example/path\"")
+                assert !data.contains("code")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "paths text json and after query" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(route_text(
+        http.Method.Get,
+        "/api/v0/paths",
+        200u16,
+        "{\"paths\":[{\"id\":51,\"path\":\"/after\",\"title\":\"After\",\"event\":false}],\"more\":false}",
+    ))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://api.example.com", "paths", "blog", "--after", "50"]) == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "51  /after  After\n"
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].url.contains("?after=50&limit=200")
+    }
+}
+
+test "empty paths and empty sites" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(route_text(http.Method.Get, "/api/v0/paths", 200u16, "{\"paths\":[],\"more\":false}"))
+        .with_route(route_text(http.Method.Get, "/api/v0/sites", 200u16, "{\"sites\":[]}"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://api.example.com", "paths", "blog"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "no paths\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["--url", "https://api.example.com", "sites"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "no sites\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["--json", "--url", "https://api.example.com", "paths", "blog"]) == 0u8
+        let doc: str = std.sys.Stdio.Capture.stdout_text()?
+        assert doc.contains("\"paths\": []")
+        assert doc.contains("\"more\": false")
+    }
+}
+
+test "missing token and config errors" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        assert run(["--url", "https://api.example.com", "sites"]) == 3u8
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("no API token")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        std.sys.Fs.make_dir_all("/home/test/.config/goatcounter")?
+        std.sys.Fs.write("/home/test/.config/goatcounter/config", std.bytes.of_str("password=nope\nurl=https://evil.example\n"))?
+        assert run(["sites"]) == 1u8
+        let err2: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err2.contains("unknown key")
+    }
+}
+
+test "config file supplies token and url" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(route_text(http.Method.Get, "/api/v0/sites", 200u16, "{\"sites\":[]}"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Fs.make_dir_all("/home/test/.config/goatcounter")?
+        std.sys.Fs.write("/home/test/.config/goatcounter/config", std.bytes.of_str("token=filetok\nurl=https://stats.example.com\n"))?
+        assert run(["sites"]) == 0u8
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert head_is(reqs, 0u64, "Authorization", "Bearer filetok")
+        assert reqs[0].url == "https://stats.example.com/api/v0/sites"
+    }
+}

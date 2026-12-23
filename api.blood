@@ -1,0 +1,668 @@
+/// GoatCounter API v0 client implemented over Blood's `http.Client`
+/// service: token auth, same-host redirects, 429 retry with
+/// `X-Rate-Limit-Reset`, 32 MiB JSON body cap, and gzip export decoding.
+namespace gcli
+
+pub const MAX_BODY_BYTES: u64 = 33_554_432u64
+const EXPORT_MAX_RESPONSE_BYTES: u64 = 1_073_741_824u64 // 1 GiB streamed range
+const EXPORT_DECOMPRESS_LIMIT: u64 = 1_073_741_824u64
+
+fn request_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 30_000u64,
+        headers_ms: 120_000u64,
+        total_ms: 120_000u64,
+        idle_ms: 120_000u64,
+    }
+}
+
+fn download_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 30_000u64,
+        headers_ms: 300_000u64,
+        total_ms: 300_000u64,
+        idle_ms: 300_000u64,
+    }
+}
+
+fn method_enum(method: str) -> http.Method {
+    match method {
+        "GET" => http.Method.Get,
+        "POST" => http.Method.Post,
+        "PUT" => http.Method.Put,
+        "PATCH" => http.Method.Patch,
+        "DELETE" => http.Method.Delete,
+        "HEAD" => http.Method.Head,
+        _ => http.Method.Get,
+    }
+}
+
+fn request_for(method: str, url: str) -> http.ClientRequest {
+    let m: http.Method = method_enum(method)
+    http.ClientRequest.new(m, url)
+}
+
+fn client_error_to_fault(method: str, display: str, err: http.ClientError) -> Fault {
+    match err {
+        http.ClientError.Request { kind, .. } => {
+            let detail: str = std.text.show(kind)
+            fault_api("$method $display: $detail", 0u16)
+        },
+        http.ClientError.Response { status, kind, .. } => {
+            match kind {
+                http.ResponseError.BodyTooLarge { max, .. } => {
+                    fault_api("$method $display: response is larger than $max bytes", 0u16)
+                },
+                http.ResponseError.Decode { detail } => {
+                    fault_api("$method $display: $detail", 0u16)
+                },
+                _ => fault_api("$method $display: HTTP $status", status),
+            }
+        },
+    }
+}
+
+/// Builds one client request with auth, JSON/content headers, timeout,
+/// and response-body cap.
+fn build_request(
+    method: str,
+    url: str,
+    token: str,
+    body: Option<str>,
+    timeout: http.ClientTimeout,
+    max_bytes: u64,
+) -> http.ClientRequest fails { Fault } {
+    let req: http.ClientRequest = request_for(method, url)
+    let req: http.ClientRequest = req.with_timeout(timeout).with_max_response_bytes(max_bytes)
+    let req: http.ClientRequest = try {
+        req.with_header("Authorization", "Bearer $token")?
+    } catch {
+        _ => fail fault_api("$method $url: invalid Authorization header", 0u16),
+    }
+    let req: http.ClientRequest = try { req.with_header("Accept", "application/json")? } catch {
+        _ => fail fault_api("$method $url: invalid Accept header", 0u16),
+    }
+    let req: http.ClientRequest = try { req.with_header("User-Agent", user_agent())? } catch {
+        _ => fail fault_api("$method $url: invalid User-Agent header", 0u16),
+    }
+    match body {
+        Option.Some(data) => {
+            let req: http.ClientRequest = try { req.with_header("Content-Type", "application/json")? } catch {
+                _ => fail fault_api("$method $url: invalid Content-Type header", 0u16),
+            }
+            req.with_json_body(data.clone())
+        },
+        Option.None => req,
+    }
+}
+
+fn is_redirect(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+}
+
+fn redirect_host_same(
+    next: std.url.Url,
+    orig_host: str,
+    orig_port: Option<u16>,
+) -> bool {
+    next.host == orig_host && next.port == orig_port
+}
+
+/// Sends one logical request, following up to four same-host redirects.
+fn send_with_redirects(
+    method: str,
+    url: str,
+    token: str,
+    body: Option<str>,
+    display: str,
+    timeout: http.ClientTimeout,
+    max_bytes: u64,
+) -> http.ClientResponse needs { http.Client } fails { Fault } {
+    let orig = try {
+        std.url.parse(url)?
+    } catch {
+        std.Malformed { .. } => fail fault_api("$method $display: invalid URL", 0u16),
+    }
+    let orig_host: str = orig.host.clone()
+    let orig_port: Option<u16> = orig.port
+    let cur_method: str = method.clone()
+    let cur_url: str = url.clone()
+    let cur_body: Option<str> = match body {
+        Option.Some(s) => Option.Some(s.clone()),
+        Option.None => Option.None,
+    }
+    let redirects: u64 = 0u64
+    loop {
+        let req: http.ClientRequest = build_request(cur_method, cur_url, token, cur_body, timeout, max_bytes)?
+        let resp: http.ClientResponse = try {
+            http.Client.execute(req)?
+        } catch {
+            e => fail client_error_to_fault(cur_method, display, e),
+        }
+        if !is_redirect(resp.status) {
+            break resp
+        }
+        match resp.header("Location") {
+            Option.None => break resp,
+            Option.Some(loc) => {
+                if loc.is_empty() {
+                    break resp
+                }
+                if redirects >= 4u64 {
+                    fail fault_api("$cur_method $display: stopped after 5 redirects", 0u16)
+                }
+                let next = try {
+                    std.url.resolve(cur_url, loc)?
+                } catch {
+                    std.Malformed { .. } => fail fault_api("$cur_method $display: invalid redirect location", 0u16),
+                }
+                if !redirect_host_same(next, orig_host, orig_port) {
+                    fail fault_api("$cur_method $display: refusing to follow a redirect to a different host", 0u16)
+                }
+                let next_url: str = next.href()
+                // 301/302/303 rewrite non-GET/HEAD to GET and drop the body;
+                // 307/308 preserve both method and body.
+                let to_get: bool = (resp.status == 301u16 || resp.status == 302u16 || resp.status == 303u16) &&
+                    cur_method != "GET" && cur_method != "HEAD"
+                if to_get {
+                    cur_body = Option.None
+                    cur_method = "GET"
+                }
+                redirects += 1u64
+                cur_url = next_url
+            },
+        }
+    }
+}
+
+fn parse_reset(raw: str) -> Option<i64> {
+    let trimmed: str = std.text.trim(raw)
+    if trimmed.is_empty() {
+        return Option.None
+    }
+    let n: i64 = try {
+        std.num.parse_i64(trimmed)?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+        std.Overflow { .. } => return Option.None,
+    }
+    if n < 0i64 {
+        return Option.None
+    }
+    Option.Some(n)
+}
+
+/// Low-level exchange: retries HTTP 429 twice, sleeping
+/// `X-Rate-Limit-Reset` seconds (or one second when absent).
+pub fn exchange(
+    method: str,
+    base: str,
+    token: str,
+    path_query: str,
+    body: Option<str>,
+    timeout: http.ClientTimeout,
+    max_bytes: u64,
+) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { Fault } {
+    let url: str = "$base$path_query"
+    let attempt: u64 = 0u64
+    loop {
+        let resp: http.ClientResponse = send_with_redirects(method, url, token, body, path_query, timeout, max_bytes)?
+        if resp.status != 429u16 {
+            break resp
+        }
+        let reset: Option<i64> = match resp.header("X-Rate-Limit-Reset") {
+            Option.Some(raw) => parse_reset(raw),
+            Option.None => Option.None,
+        }
+        match reset {
+            Option.Some(secs) => {
+                if secs > 30i64 {
+                    fail fault_api("$method $path_query: rate limit resets in ${secs}s", 0u16)
+                }
+            },
+            Option.None => (),
+        }
+        if attempt >= 2u64 {
+            break resp
+        }
+        let wait_secs: i64 = match reset {
+            Option.Some(secs) => secs,
+            Option.None => 1i64,
+        }
+        std.sys.Clock.sleep(std.time.seconds(wait_secs))
+        attempt += 1u64
+    }
+}
+
+fn trim_bytes_view(bytes: [u8]) -> [u8] {
+    let start: u64 = 0u64
+    let end: u64 = bytes.len()
+    while start < end && (bytes[start] == 32u8 || bytes[start] == 9u8 || bytes[start] == 10u8 || bytes[start] == 13u8) {
+        start += 1u64
+    }
+    while end > start && (bytes[end - 1u64] == 32u8 || bytes[end - 1u64] == 9u8 || bytes[end - 1u64] == 10u8 || bytes[end - 1u64] == 13u8) {
+        end -= 1u64
+    }
+    bytes[start..end]
+}
+
+@derive(std.Json)
+struct ApiErrorsBody {
+    error: Option<str> = Option.None,
+    errors: Option<Map<str, Vec<str>>> = Option.None,
+}
+
+fn join_error_map(errors: Map<str, Vec<str>>) -> str {
+    let keys: Vec<str> = []
+    for key in errors.keys_view() {
+        keys.push(key.clone())
+    }
+    keys.sort()
+    let out: str = ""
+    for i in 0..keys.len() {
+        if i > 0u64 {
+            out.push("; ")
+        }
+        let key: str = keys[i].clone()
+        out.push(key)
+        out.push(": ")
+        match errors.get_cloned(keys[i]) {
+            Option.Some(list) => {
+                for j in 0..list.len() {
+                    if j > 0u64 {
+                        out.push("; ")
+                    }
+                    out.push(list[j])
+                }
+            },
+            Option.None => (),
+        }
+    }
+    out
+}
+
+/// Formats a non-success API response body the way Go's formatAPIError did.
+pub fn format_api_error(status: u16, body: [u8]) -> str {
+    if status == 414u16 {
+        return "HTTP 414: request URI too long (server/proxy request-line limit)"
+    }
+    let trimmed: [u8] = trim_bytes_view(body)
+    if trimmed.len() == 0u64 {
+        return "HTTP $status"
+    }
+    let text_opt: Option<str> = try {
+        Option.Some(std.text.from_utf8_slice(trimmed)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    match text_opt {
+        Option.Some(text) => {
+            let parsed: Option<ApiErrorsBody> = try {
+                Option.Some(std.json.decode<ApiErrorsBody>(text)?)
+            } catch {
+                _ => Option<ApiErrorsBody>.None,
+            }
+            match parsed {
+                Option.Some(body_obj) => {
+                    let err_text: str = match body_obj.error {
+                        Option.Some(msg) => msg,
+                        Option.None => "",
+                    }
+                    if !err_text.is_empty() {
+                        return "HTTP $status: $err_text"
+                    }
+                    match body_obj.errors {
+                        Option.Some(map) => {
+                            if map.len() > 0u64 {
+                                return "HTTP $status: ${join_error_map(map)}"
+                            }
+                        },
+                        Option.None => (),
+                    }
+                },
+                Option.None => (),
+            }
+            let n: u64 = if text.len() > 300u64 { std.text.floor_char_boundary(text, 300u64) } else { text.len() }
+            "HTTP $status: ${text[..n]}"
+        },
+        Option.None => {
+            let out: str = std.text.from_utf8_lossy(trimmed)
+            let n: u64 = if out.len() > 300u64 { std.text.floor_char_boundary(out, 300u64) } else { out.len() }
+            "HTTP $status: ${out[..n]}"
+        },
+    }
+}
+
+fn decode_json<T: std.Json>(method: str, display: str, body: [u8]) -> T fails { Fault } {
+    try {
+        std.json.decode_bytes<T>(body)?
+    } catch {
+        e => {
+            let detail: str = std.text.show(e)
+            fail fault_api("$method $display: invalid JSON: $detail", 0u16)
+        },
+    }
+}
+
+fn expect_status(method: str, display: str, resp: http.ClientResponse, ok: [u16]) -> () fails { Fault } {
+    for s in ok {
+        if resp.status == s {
+            return ()
+        }
+    }
+    let msg: str = format_api_error(resp.status, resp.body.view_of())
+    fail fault_api("$method $display: $msg", resp.status)
+}
+
+// --- query builders -------------------------------------------------------
+
+fn build_total_query(start: str, end: str, path: str) -> str {
+    let q: str = ""
+    if !end.is_empty() { push_query_pair(mut q, "end", end) }
+    if !path.is_empty() {
+        push_query_pair(mut q, "include_paths", path)
+        push_query_pair(mut q, "path_by_name", "true")
+    }
+    if !start.is_empty() { push_query_pair(mut q, "start", start) }
+    if q.is_empty() { "" } else { "?$q" }
+}
+
+fn build_hits_query(
+    start: str,
+    end: str,
+    limit: i64,
+    path: str,
+    exclude: Vec<i64>,
+) -> str {
+    let q: str = ""
+    if !end.is_empty() { push_query_pair(mut q, "end", end) }
+    if !exclude.is_empty() {
+        let ids: str = ""
+        for i in 0..exclude.len() {
+            if i > 0u64 { ids.push(",") }
+            ids.push("${exclude[i]}")
+        }
+        push_query_pair(mut q, "exclude_paths", ids)
+    }
+    if !path.is_empty() { push_query_pair(mut q, "include_paths", path) }
+    if limit > 0i64 { push_query_pair(mut q, "limit", "$limit") }
+    if !path.is_empty() { push_query_pair(mut q, "path_by_name", "true") }
+    if !start.is_empty() { push_query_pair(mut q, "start", start) }
+    if q.is_empty() { "" } else { "?$q" }
+}
+
+fn build_stat_page_query(
+    start: str,
+    end: str,
+    limit: i64,
+    offset: i64,
+    path: str,
+) -> str {
+    let q: str = ""
+    if !end.is_empty() { push_query_pair(mut q, "end", end) }
+    if !path.is_empty() { push_query_pair(mut q, "include_paths", path) }
+    if limit > 0i64 { push_query_pair(mut q, "limit", "$limit") }
+    if offset > 0i64 { push_query_pair(mut q, "offset", "$offset") }
+    if !path.is_empty() { push_query_pair(mut q, "path_by_name", "true") }
+    if !start.is_empty() { push_query_pair(mut q, "start", start) }
+    if q.is_empty() { "" } else { "?$q" }
+}
+
+fn build_refs_query(start: str, end: str, limit: i64, offset: i64) -> str {
+    let q: str = ""
+    if !end.is_empty() { push_query_pair(mut q, "end", end) }
+    if limit > 0i64 { push_query_pair(mut q, "limit", "$limit") }
+    if offset > 0i64 { push_query_pair(mut q, "offset", "$offset") }
+    if !start.is_empty() { push_query_pair(mut q, "start", start) }
+    if q.is_empty() { "" } else { "?$q" }
+}
+
+fn build_paths_query(limit: i64, after: i64) -> str {
+    let q: str = ""
+    if after > 0i64 { push_query_pair(mut q, "after", "$after") }
+    if limit > 0i64 { push_query_pair(mut q, "limit", "$limit") }
+    if q.is_empty() { "" } else { "?$q" }
+}
+
+// --- API calls ------------------------------------------------------------
+
+fn get_json<T: std.Json>(
+    base: str,
+    token: str,
+    path_with_query: str,
+    display_path: str,
+) -> T needs { http.Client, std.sys.Clock } fails { Fault } {
+    let resp: http.ClientResponse = exchange(
+        "GET", base, token, path_with_query, Option.None, request_timeout(), MAX_BODY_BYTES,
+    )?
+    expect_status("GET", display_path, resp, [200u16])?
+    decode_json<T>("GET", display_path, resp.body.view_of())?
+}
+
+pub fn api_list_sites(base: str, token: str) -> Vec<Site> needs { http.Client, std.sys.Clock } fails { Fault } {
+    let env: SitesEnvelope = get_json<SitesEnvelope>(base, token, "/api/v0/sites", "/api/v0/sites")?
+    match env.sites {
+        Option.Some(list) => list,
+        Option.None => [],
+    }
+}
+
+pub fn api_me(base: str, token: str) -> TokenInfo needs { http.Client, std.sys.Clock } fails { Fault } {
+    let env: MeEnvelope = get_json<MeEnvelope>(base, token, "/api/v0/me", "/api/v0/me")?
+    match env.token {
+        Option.Some(info) => info,
+        Option.None => TokenInfo {},
+    }
+}
+
+pub fn api_paths(base: str, token: str, limit: i64, after: i64) -> PathsPage needs { http.Client, std.sys.Clock } fails { Fault } {
+    let pq: str = "/api/v0/paths${build_paths_query(limit, after)}"
+    get_json<PathsPage>(base, token, pq, "/api/v0/paths")?
+}
+
+fn send_json_body(
+    method: str,
+    base: str,
+    token: str,
+    path: str,
+    body: str,
+    ok: [u16],
+) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { Fault } {
+    let resp: http.ClientResponse = exchange(
+        method, base, token, path, Option.Some(body.clone()), request_timeout(), MAX_BODY_BYTES,
+    )?
+    expect_status(method, path, resp, ok)?
+    resp
+}
+
+pub fn api_create_site(
+    base: str,
+    token: str,
+    code: str,
+    link_domain: str,
+) -> Site needs { http.Client, std.sys.Clock } fails { Fault } {
+    let body: str = if link_domain.is_empty() {
+        "{\"code\":${json_quote(code)}}"
+    } else {
+        "{\"code\":${json_quote(code)},\"link_domain\":${json_quote(link_domain)}}"
+    }
+    let resp = send_json_body("PUT", base, token, "/api/v0/sites", body, [200u16])?
+    decode_json<Site>("PUT", "/api/v0/sites", resp.body.view_of())?
+}
+
+pub fn api_get_site(base: str, token: str, id: i64) -> Site needs { http.Client, std.sys.Clock } fails { Fault } {
+    let path: str = "/api/v0/sites/$id"
+    get_json<Site>(base, token, path, path)?
+}
+
+pub fn api_update_site(base: str, token: str, id: i64, link_domain: str) -> Site needs { http.Client, std.sys.Clock } fails { Fault } {
+    let path: str = "/api/v0/sites/$id"
+    let body: str = "{\"link_domain\":${json_quote(link_domain)}}"
+    let resp = send_json_body("PATCH", base, token, path, body, [200u16])?
+    decode_json<Site>("PATCH", path, resp.body.view_of())?
+}
+
+pub fn api_total(
+    base: str,
+    token: str,
+    start: str,
+    end: str,
+    path: str,
+) -> Total needs { http.Client, std.sys.Clock } fails { Fault } {
+    let pq: str = "/api/v0/stats/total${build_total_query(start, end, path)}"
+    get_json<Total>(base, token, pq, "/api/v0/stats/total")?
+}
+
+pub fn api_hits(
+    base: str,
+    token: str,
+    start: str,
+    end: str,
+    limit: i64,
+    path: str,
+    exclude: Vec<i64>,
+) -> HitsPage needs { http.Client, std.sys.Clock } fails { Fault } {
+    let pq: str = "/api/v0/stats/hits${build_hits_query(start, end, limit, path, exclude)}"
+    get_json<HitsPage>(base, token, pq, "/api/v0/stats/hits")?
+}
+
+pub fn api_stat_page(
+    base: str,
+    token: str,
+    page: str,
+    start: str,
+    end: str,
+    limit: i64,
+    offset: i64,
+    path: str,
+) -> StatPage needs { http.Client, std.sys.Clock } fails { Fault } {
+    let path_only: str = "/api/v0/stats/$page"
+    let pq: str = "$path_only${build_stat_page_query(start, end, limit, offset, path)}"
+    get_json<StatPage>(base, token, pq, path_only)?
+}
+
+pub fn api_path_refs(
+    base: str,
+    token: str,
+    path_id: i64,
+    start: str,
+    end: str,
+    limit: i64,
+    offset: i64,
+) -> RefsPage needs { http.Client, std.sys.Clock } fails { Fault } {
+    let path_only: str = "/api/v0/stats/hits/$path_id"
+    let pq: str = "$path_only${build_refs_query(start, end, limit, offset)}"
+    let raw: PathRefsPage = get_json<PathRefsPage>(base, token, pq, path_only)?
+    let stats: Vec<Ref> = match raw.refs {
+        Option.Some(list) => list,
+        Option.None => [],
+    }
+    RefsPage { stats: Option.Some(stats), more: raw.more }
+}
+
+pub fn api_top_refs(
+    base: str,
+    token: str,
+    start: str,
+    end: str,
+    limit: i64,
+    offset: i64,
+) -> RefsPage needs { http.Client, std.sys.Clock } fails { Fault } {
+    let pq: str = "/api/v0/stats/toprefs${build_refs_query(start, end, limit, offset)}"
+    get_json<RefsPage>(base, token, pq, "/api/v0/stats/toprefs")?
+}
+
+pub fn api_start_export(
+    base: str,
+    token: str,
+    start_from_hit_id: i64,
+) -> Export needs { http.Client, std.sys.Clock } fails { Fault } {
+    let body: str = if start_from_hit_id > 0i64 {
+        "{\"format\":\"csv\",\"start_from_hit_id\":$start_from_hit_id}"
+    } else {
+        "{\"format\":\"csv\"}"
+    }
+    let resp = send_json_body("POST", base, token, "/api/v0/export", body, [202u16, 200u16])?
+    decode_json<Export>("POST", "/api/v0/export", resp.body.view_of())?
+}
+
+pub fn api_get_export(base: str, token: str, id: i64) -> Export needs { http.Client, std.sys.Clock } fails { Fault } {
+    let path: str = "/api/v0/export/$id"
+    get_json<Export>(base, token, path, path)?
+}
+
+pub enum DownloadResult {
+    Pending,
+    Csv { bytes: Vec<u8> },
+}
+
+fn export_file_gone(status: u16, msg: str) -> bool {
+    if status == 410u16 {
+        return true
+    }
+    if status != 400u16 && status != 404u16 {
+        return false
+    }
+    let low: str = std.text.ascii_lower_str(msg)
+    low.contains("deleted") || low.contains("no such file") || low.contains("not exist")
+}
+
+fn is_gzip_response(content_type: Option<str>, body: [u8]) -> bool {
+    match content_type {
+        Option.Some(ct) => {
+            if std.text.ascii_lower_str(ct).contains("gzip") {
+                return true
+            }
+        },
+        Option.None => (),
+    }
+    body.len() >= 2u64 && body[0] == 0x1fu8 && body[1] == 0x8bu8
+}
+
+fn parse_content_type(resp: http.ClientResponse) -> Option<str> {
+    resp.header("Content-Type")
+}
+
+/// Fetches an export download. Returns Pending on HTTP 202; otherwise
+/// decompresses gzip and returns the CSV bytes. The JSON stdout path
+/// enforces the 32 MiB cap after decompression; streamed downloads do not.
+pub fn api_download_export(
+    base: str,
+    token: str,
+    id: i64,
+    embed_cap: bool,
+) -> DownloadResult needs { http.Client, std.sys.Clock } fails { Fault } {
+    let path: str = "/api/v0/export/$id/download"
+    let resp: http.ClientResponse = exchange(
+        "GET", base, token, path, Option.None, download_timeout(), EXPORT_MAX_RESPONSE_BYTES,
+    )?
+    if resp.status == 202u16 {
+        return DownloadResult.Pending
+    }
+    if resp.status != 200u16 {
+        let msg: str = format_api_error(resp.status, resp.body.view_of())
+        if export_file_gone(resp.status, msg) {
+            fail fault_api("export $id file is gone: $msg", 0u16)
+        }
+        fail fault_api("GET $path: $msg", resp.status)
+    }
+    let ctype: Option<str> = parse_content_type(resp)
+    let body_view: [u8] = resp.body.view_of()
+    let bytes: Vec<u8> = if is_gzip_response(ctype, body_view) {
+        let decompressed: Vec<u8> = try {
+            std.compress.gzip.decompress(body_view, EXPORT_DECOMPRESS_LIMIT)?
+        } catch {
+            e => {
+                let detail: str = std.text.show(e)
+                fail fault_api("export $id: gzip: $detail", 0u16)
+            },
+        }
+        decompressed
+    } else {
+        resp.body.clone()
+    }
+    if embed_cap && bytes.len() > MAX_BODY_BYTES {
+        fail fault_api("export $id: response is larger than ${MAX_BODY_BYTES} bytes", 0u16)
+    }
+    DownloadResult.Csv { bytes }
+}

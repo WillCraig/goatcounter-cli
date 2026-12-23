@@ -1,0 +1,343 @@
+/// Pure helpers shared by command parsing, URL selection, snippets, and
+/// terminal-safe rendering.
+namespace gcli
+
+pub fn fault_usage(msg: str) -> Fault {
+    Fault.Usage { msg: msg.clone() }
+}
+
+pub fn fault_auth(msg: str) -> Fault {
+    Fault.Auth { msg: msg.clone() }
+}
+
+pub fn fault_api(msg: str, status: u16) -> Fault {
+    Fault.Api { msg: msg.clone(), status }
+}
+
+/// `io_error_text` renders an IoError in the same shape Go's `%w` path
+/// errors had, without leaking unrelated details.
+pub fn io_error_text(context: str, e: std.sys.IoError) -> str {
+    let detail: str = e.kind.message()
+    if e.path.is_empty() {
+        "$context: $detail"
+    } else {
+        "$context: ${e.path}: $detail"
+    }
+}
+
+/// Lowercases and removes a trailing dot/host-port suffix for host checks.
+pub fn is_goatcounter_host(host: str) -> bool {
+    let h: str = std.text.ascii_lower_str(host)
+    if h.ends_with(".") {
+        h = h[..h.len() - 1u64].clone()
+    }
+    if !h.starts_with("[") {
+        // SplitHostPort-style removal when a port is embedded.
+        let colon: i64 = -1i64
+        for i in 0..h.len() {
+            if h.byte(i) == ':' {
+                colon = i.to_i64()
+            }
+        }
+        if colon >= 0i64 {
+            h = h[..colon.to_u64()].clone()
+        }
+    }
+    h == "goatcounter.com" || h.ends_with(".goatcounter.com")
+}
+
+pub fn host_of(raw: str) -> str {
+    try {
+        let u = std.url.parse(raw)?
+        u.host.clone()
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+pub fn dashboard_url(api_base: str, code: str, cname: Option<str>) -> str {
+    match cname {
+        Option.Some(value) => {
+            if !value.is_empty() {
+                if value.contains("://") {
+                    return value.clone()
+                }
+                return "https://$value"
+            }
+        },
+        Option.None => (),
+    }
+    if !code.is_empty() && is_goatcounter_host(host_of(api_base)) {
+        return "https://$code.goatcounter.com"
+    }
+    trim_right_slash(api_base)
+}
+
+pub fn trim_right_slash(s: str) -> str {
+    let n: u64 = s.len()
+    while n > 0u64 && s.byte(n - 1u64) == '/' {
+        n -= 1u64
+    }
+    s[..n].clone()
+}
+
+pub fn trim_left_dashes(s: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len() && s.byte(i) == '-' {
+        i += 1u64
+    }
+    s[i..].clone()
+}
+
+/// Splits on the first `=` and returns `(name, value, true)`, or the whole
+/// token as the name with `has_value = false`.
+pub fn cut_eq(token: str) -> (str, str, bool) {
+    let i: u64 = 0u64
+    while i < token.len() {
+        if token.byte(i) == '=' {
+            return (token[..i].clone(), token[i + 1u64..].clone(), true)
+        }
+        i += 1u64
+    }
+    (token.clone(), "", false)
+}
+
+pub fn parse_i64_or_fault(raw: str, name: str) -> i64 fails { Fault } {
+    try {
+        std.num.parse_i64(raw)?
+    } catch {
+        std.Malformed { .. } => fail fault_usage("--$name must be a number"),
+        std.Overflow { .. } => fail fault_usage("--$name must be a number"),
+    }
+}
+
+pub fn parse_positive_id(raw: str, flag_name: str) -> i64 fails { Fault } {
+    let n: i64 = try {
+        std.num.parse_i64(raw)?
+    } catch {
+        std.Malformed { .. } => fail fault_usage("--$flag_name must be a positive integer"),
+        std.Overflow { .. } => fail fault_usage("--$flag_name must be a positive integer"),
+    }
+    if n < 1i64 {
+        fail fault_usage("--$flag_name must be a positive integer")
+    }
+    n
+}
+
+pub fn parse_site_id(raw: str) -> i64 fails { Fault } {
+    let n: i64 = try {
+        std.num.parse_i64(raw)?
+    } catch {
+        std.Malformed { .. } => fail fault_usage("site id must be a positive integer"),
+        std.Overflow { .. } => fail fault_usage("site id must be a positive integer"),
+    }
+    if n < 1i64 {
+        fail fault_usage("site id must be a positive integer")
+    }
+    n
+}
+
+pub fn check_code(code: str) -> () fails { Fault } {
+    if code.len() < 2u64 || code.len() > 50u64 {
+        fail fault_usage("site code must be 2 to 50 characters")
+    }
+    for i in 0..code.len() {
+        let c: u8 = code.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c == '-' && i > 0u64 && i < code.len() - 1u64)
+        if !ok {
+            fail fault_usage("site code \"$code\" must be a lowercase hostname label")
+        }
+    }
+}
+
+pub fn check_link(raw: str) -> () fails { Fault } {
+    let parsed = try {
+        std.url.parse(raw)?
+    } catch {
+        std.Malformed { .. } => fail fault_usage("--link-domain must be an http or https URL"),
+    }
+    if parsed.host.is_empty() || (parsed.scheme != "http" && parsed.scheme != "https") {
+        fail fault_usage("--link-domain must be an http or https URL")
+    }
+}
+
+/// Converts a YYYY-MM-DD UTC day into the RFC3339 boundary the API takes.
+pub fn day(raw: str, end_of_day: bool) -> str fails { Fault } {
+    if raw.is_empty() {
+        return ""
+    }
+    let d = try {
+        std.time.parse_date(raw)?
+    } catch {
+        std.Malformed { .. } => fail fault_usage("date \"$raw\" must be YYYY-MM-DD"),
+    }
+    if std.time.format_date(d) != raw {
+        fail fault_usage("date \"$raw\" must be YYYY-MM-DD")
+    }
+    if end_of_day {
+        "${std.time.format_date(d)}T23:59:59Z"
+    } else {
+        "${std.time.format_date(d)}T00:00:00Z"
+    }
+}
+
+/// Equal-length UTC window immediately before inclusive `from..to`.
+pub fn previous_range(from: str, to: str) -> (str, str) fails { Fault } {
+    let from_day = try {
+        std.time.parse_date(from)?
+    } catch {
+        std.Malformed { .. } => fail fault_usage("date \"$from\" must be YYYY-MM-DD"),
+    }
+    let to_day = try {
+        std.time.parse_date(to)?
+    } catch {
+        std.Malformed { .. } => fail fault_usage("date \"$to\" must be YYYY-MM-DD"),
+    }
+    let days: i64 = std.time.days_from_civil(to_day) - std.time.days_from_civil(from_day) + 1i64
+    let prev_to = std.time.add_days(from_day, -1i64)
+    let prev_from = std.time.add_days(prev_to, -(days - 1i64))
+    ("${std.time.format_date(prev_from)}T00:00:00Z", "${std.time.format_date(prev_to)}T23:59:59Z")
+}
+
+fn has_bad_host_byte(host: str) -> bool {
+    let i: u64 = 0u64
+    while i < host.len() {
+        let d = std.text.decode_char(host, i)
+        let c = d.c
+        if c <= 0x20u32 || c == 0x7fu32 || c == 34u32 || c == 39u32 || c == 60u32 || c == 62u32 || std.text.is_whitespace(c) {
+            return true
+        }
+        i += d.len
+    }
+    false
+}
+
+/// Cleans a user-supplied API base URL. A trailing `/api/v0` is removed.
+pub fn normalize_base(raw_in: str) -> str fails { Fault } {
+    let raw: str = std.text.trim(raw_in)
+    if raw.is_empty() {
+        fail fault_usage("empty api url")
+    }
+    if !raw.contains("://") {
+        let prefixed: str = "https://$raw"
+        raw = prefixed
+    }
+    // Check the authority as written for whitespace, quotes, angles, and userinfo
+    // before the WHATWG parser gets a chance to reject or percent-encode it.
+    let scheme_end: u64 = 0u64
+    for i in 0..raw.len() {
+        if i + 3u64 <= raw.len() && raw.byte(i) == ':' && raw.byte(i + 1u64) == '/' && raw.byte(i + 2u64) == '/' {
+            scheme_end = i
+            break
+        }
+    }
+    let authority_start: u64 = scheme_end + 3u64
+    let authority_end: u64 = raw.len()
+    for i in authority_start..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            authority_end = i
+            break
+        }
+    }
+    let authority: str = raw[authority_start..authority_end].clone()
+    if authority.contains("@") {
+        fail fault_usage("api url must not contain credentials")
+    }
+    if has_bad_host_byte(authority) {
+        fail fault_usage("api url \"$raw\" has an invalid host")
+    }
+    let u = try {
+        std.url.parse(raw)?
+    } catch {
+        std.Malformed { .. } => fail fault_usage("api url: invalid URL"),
+    }
+    if u.scheme != "http" && u.scheme != "https" {
+        fail fault_usage("api url \"$raw\" must be http or https")
+    }
+    if u.host.is_empty() {
+        fail fault_usage("api url \"$raw\" has no host")
+    }
+    let path: str = trim_right_slash(u.path)
+    if path != "" && path != "/api" && path != "/api/v0" {
+        fail fault_usage("api url must be the site origin, not \"${u.path}\"")
+    }
+    let out: str = "${u.scheme}://${u.host}"
+    match u.port {
+        Option.Some(p) => out.push(":$p"),
+        Option.None => (),
+    }
+    out
+}
+
+pub fn html_escape(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c
+        if c == 38u32 {
+            out.push("&amp;")
+        } else if c == 39u32 {
+            out.push("&#39;")
+        } else if c == 60u32 {
+            out.push("&lt;")
+        } else if c == 62u32 {
+            out.push("&gt;")
+        } else if c == 34u32 {
+            out.push("&#34;")
+        } else {
+            out.push(s[i..i + d.len])
+        }
+        i += d.len
+    }
+    out
+}
+
+pub fn snippet_for(base: str) -> (str, str) fails { Fault } {
+    let u = try {
+        std.url.parse(base)?
+    } catch {
+        std.Malformed { .. } => fail fault_usage("api url: invalid URL"),
+    }
+    let count_url: str = "${trim_right_slash(base)}/count"
+    let src: str = if is_goatcounter_host(u.host) {
+        "//gc.zgo.at/count.js"
+    } else {
+        "${trim_right_slash(base)}/count.js"
+    }
+    let script: str = "<script data-goatcounter=\"${html_escape(count_url)}\"\n        async src=\"${html_escape(src)}\"></script>"
+    (script, count_url)
+}
+
+/// Strips C0 controls, DEL, and C1 controls from site-supplied terminal text.
+pub fn safe_text(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c
+        if c > 0x1fu32 && !(c >= 0x7fu32 && c <= 0x9fu32) {
+            out.push(s[i..i + d.len])
+        }
+        i += d.len
+    }
+    out
+}
+
+/// Escapes a string for a quoted JSON member. Numbers and punctuation are
+/// handled by callers; this covers the control characters and quotes.
+pub fn json_quote(s: str) -> str {
+    std.json.encode(s)
+}
+
+/// Appends `key=value` to a form-encoded query string, joining with `&`
+/// when one is already present.
+pub fn push_query_pair(mut q: str, key: str, value: str) -> () {
+    if !q.is_empty() {
+        q.push("&")
+    }
+    q.push(key)
+    q.push("=")
+    std.url.encode_form(mut q, value)
+}

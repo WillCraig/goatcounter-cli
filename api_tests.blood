@@ -1,0 +1,166 @@
+namespace gcli
+
+fn route_h(method: http.Method, path: str, status: u16, headers: http.ClientHeaders, body: str) -> http.StubRoute {
+    let data: Vec<u8> = std.bytes.of_str(body)
+    http.StubRoute.ok(method, http.StubMatch.Exact { path: path.clone() }, status, headers.clone(), move data)
+}
+
+fn hdr(name: str, value: str) -> http.ClientHeaders {
+    let h: http.ClientHeaders = http.ClientHeaders.new()
+    try { h.set(name, value)? } catch { _ => () }
+    h
+}
+
+test "429 retries twice with fixed clock" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/api/v0/sites".clone() }, 429u16, "slow down"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://api.example.com", "sites"]) == 1u8
+        assert http.ClientStubCtrl.request_count() == 3u64
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("HTTP 429: slow down")
+    }
+}
+
+test "429 reset above 30 seconds fails immediately" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(route_h(http.Method.Get, "/api/v0/sites", 429u16, hdr("X-Rate-Limit-Reset", "31"), ""))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://api.example.com", "sites"]) == 1u8
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("rate limit resets in 31s")
+    }
+}
+
+test "401 exits 3 and redacts token" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/api/v0/sites".clone() }, 401u16, "{\"error\":\"bad tok-super-secret token\"}"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok-super-secret")
+        assert run(["--url", "https://api.example.com", "sites"]) == 3u8
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("[redacted]")
+        assert !err.contains("tok-super-secret")
+    }
+}
+
+test "json error object for forbidden" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/api/v0/me".clone() }, 403u16, "{\"error\":\"no site-read\"}"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--json", "--url", "https://api.example.com", "whoami"]) == 3u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("\"error\": \"GET /api/v0/me: HTTP 403: no site-read\"")
+        assert err.contains("\"exit_code\": 3")
+    }
+}
+
+test "api errors map is sorted" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/api/v0/sites".clone() }, 400u16, "{\"errors\":{\"b\":[\"two\"],\"a\":[\"one\",\"uno\"]}}"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://api.example.com", "sites"]) == 1u8
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("HTTP 400: a: one; uno; b: two")
+    }
+}
+
+test "414 hides proxy body" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/api/v0/sites".clone() }, 414u16, "proxy junk"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://api.example.com", "sites"]) == 1u8
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("HTTP 414: request URI too long (server/proxy request-line limit)")
+        assert !err.contains("proxy junk")
+    }
+}
+
+test "cross-host redirect is refused" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(route_h(http.Method.Get, "/api/v0/sites", 302u16, hdr("Location", "https://other.example/api/v0/sites"), ""))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "redirect-secret-token")
+        assert run(["--url", "https://api.example.com", "sites"]) == 1u8
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("different host")
+        assert !err.contains("redirect-secret-token")
+    }
+}
+
+test "same-host redirect follows with auth" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(route_h(http.Method.Get, "/api/v0/sites", 302u16, hdr("Location", "/api/v0/sites-moved"), ""))
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/api/v0/sites-moved".clone() }, 200u16, "{\"sites\":[{\"id\":4,\"code\":\"moved\",\"link_domain\":\"https://m.example\"}]}"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--json", "--url", "https://api.example.com", "sites"]) == 0u8
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[1].url == "https://api.example.com/api/v0/sites-moved"
+        assert head_is(reqs, 1u64, "Authorization", "Bearer tok")
+        let doc: str = std.sys.Stdio.Capture.stdout_text()?
+        assert doc.contains("\"code\": \"moved\"")
+    }
+}
+
+test "paths max pages reports more" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/api/v0/paths".clone() }, 200u16, "{\"paths\":[{\"id\":1,\"path\":\"/p\",\"title\":\"\",\"event\":false}],\"more\":true}"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--json", "--url", "https://api.example.com", "paths", "blog"]) == 0u8
+        assert http.ClientStubCtrl.request_count() == 100u64
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert !reqs[0].url.contains("after=")
+        assert reqs[1].url.contains("after=1")
+        let doc: str = std.sys.Stdio.Capture.stdout_text()?
+        assert doc.contains("\"more\": true")
+    }
+}
+
+test "whoami permission mixed array 255" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/api/v0/me".clone() }, 200u16, "{\"user\":{\"email\":\"person@example.com\"},\"token\":{\"name\":\"ci\",\"permissions\":255,\"sites\":[4,9],\"token\":\"secret\"}}"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "super-secret-token-value")
+        assert run(["--json", "--url", "https://api.example.com", "whoami"]) == 0u8
+        let doc: str = std.sys.Stdio.Capture.stdout_text()?
+        assert doc.contains("\"name\": \"ci\"")
+        assert doc.contains("\"sites\": [\n    4,\n    9\n  ]")
+        assert doc.contains("\"count\"")
+        assert doc.contains("\"stats\",\n    1,\n    128")
+        assert !doc.contains("person@example.com")
+        assert !doc.contains("secret")
+    }
+}
+
+test "token redaction only for long tokens" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/api/v0/sites".clone() }, 401u16, "{\"error\":\"token tok rejected\"}"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://api.example.com", "sites"]) == 3u8
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("token tok rejected")
+    }
+}

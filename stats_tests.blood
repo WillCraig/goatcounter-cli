@@ -1,0 +1,194 @@
+namespace gcli
+
+fn stats_route(method: http.Method, path: str, body: str) -> http.StubRoute {
+    http.StubRoute.text(method, http.StubMatch.Exact { path: path.clone() }, 200u16, body)
+}
+
+test "stats daily text and json" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(stats_route(http.Method.Get, "/api/v0/stats/total", "{\"total\":5,\"total_events\":1,\"total_utc\":4,\"stats\":[{\"day\":\"2019-08-10\",\"hourly\":[0,9,0],\"daily\":3,\"weekly\":8},{\"day\":\"not-a-utc-bucket\",\"daily\":1}]}"))
+        .with_route(stats_route(http.Method.Get, "/api/v0/stats/hits", "{\"hits\":[{\"count\":3,\"path_id\":9,\"path\":\"/\",\"title\":\"Home\",\"max\":3,\"stats\":[{\"day\":\"2019-08-10\",\"hourly\":[0,9,0],\"daily\":3,\"monthly\":2}]}],\"total\":3,\"more\":false}"))
+        .with_route(stats_route(http.Method.Get, "/api/v0/stats/toprefs", "{\"stats\":[{\"name\":\"Google\",\"count\":6,\"ref_scheme\":\"g\"}],\"more\":false}"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://api.example.com", "stats", "blog", "--from", "2019-08-10", "--to", "2019-08-11"]) == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("blog  https://api.example.com\n")
+        assert out.contains("2019-08-10 .. 2019-08-11\n")
+        assert out.contains("visitors: 5\nevents: 1\nutc visitors: 4\n")
+        assert out.contains("2019-08-10  3\n")
+        assert out.contains("not-a-utc-bucket  1\n")
+        assert out.contains("      3  /  Home\n")
+        assert out.contains("      6  Google  g\n")
+        assert !out.contains("hourly")
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        assert reqs[0].url.contains("start=2019-08-10T00%3A00%3A00Z")
+        assert reqs[0].url.contains("end=2019-08-11T23%3A59%3A59Z")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["--json", "--url", "https://api.example.com", "stats", "blog", "--from", "2019-08-10", "--to", "2019-08-11"]) == 0u8
+        let doc: str = std.sys.Stdio.Capture.stdout_text()?
+        assert doc.contains("\"from\": \"2019-08-10\"")
+        assert doc.contains("\"by_day\": [")
+        assert doc.contains("\"hourly\": [")
+        assert doc.contains("\"weekly\": 8")
+        assert doc.contains("\"monthly\": 2")
+        assert doc.contains("\"path_id\": 9")
+        assert doc.contains("\"ref_scheme\": \"g\"")
+        assert !doc.contains("\"stats\":")
+    }
+}
+
+test "stats with breakdowns and percentages" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(stats_route(http.Method.Get, "/api/v0/stats/total", "{\"total\":10,\"total_events\":1,\"total_utc\":10}"))
+        .with_route(stats_route(http.Method.Get, "/api/v0/stats/hits", "{\"hits\":[{\"count\":4,\"path\":\"/\",\"title\":\"Home\"}],\"more\":false}"))
+        .with_route(stats_route(http.Method.Get, "/api/v0/stats/toprefs", "{\"stats\":[{\"name\":\"Google\",\"count\":3,\"ref_scheme\":\"g\"}],\"more\":false}"))
+        .with_route(stats_route(http.Method.Get, "/api/v0/stats/sizes", "{\"stats\":[{\"id\":\"phone\",\"name\":\"\",\"count\":4},{\"id\":\"tablet\",\"count\":1}],\"more\":false}"))
+        .with_route(stats_route(http.Method.Get, "/api/v0/stats/browsers", "{\"stats\":[{\"id\":\"Firefox\",\"name\":\"Firefox\",\"count\":4},{\"name\":\"Nameless\",\"count\":1}],\"more\":true}"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://api.example.com", "stats", "blog", "--from", "2026-11-01", "--to", "2026-11-07", "--top", "2", "--with", "sizes,browsers"]) == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\nsizes\n")
+        assert out.contains("\nbrowsers\n")
+        assert out.contains("Firefox  40%")
+        assert out.contains("Nameless")
+        assert out.contains("more browsers exist; raise --top")
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 5u64
+        assert reqs[3].url.contains("limit=2")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["--json", "--url", "https://api.example.com", "stats", "blog", "--from", "2026-11-01", "--to", "2026-11-07", "--with", "browsers", "--top", "2"]) == 0u8
+        let doc: str = std.sys.Stdio.Capture.stdout_text()?
+        assert doc.contains("\"breakdowns\": {")
+        assert doc.contains("\"rows\": [")
+        assert doc.contains("\"id\": \"Firefox\"")
+        assert doc.contains("\"name\": \"Nameless\"")
+        assert doc.contains("\"more\": true")
+        assert !doc.contains("\"refs\"")
+    }
+}
+
+test "stats previous window" {
+    let first: http.StubRoute = http.StubRoute.text(
+        http.Method.Get,
+        http.StubMatch.Target { target: "/api/v0/stats/total?end=2026-11-14T23%3A59%3A59Z&start=2026-11-08T00%3A00%3A00Z".clone() },
+        200u16,
+        "{\"total\":20,\"total_events\":2,\"total_utc\":18}",
+    )
+    let prev: http.StubRoute = http.StubRoute.text(
+        http.Method.Get,
+        http.StubMatch.Target { target: "/api/v0/stats/total?end=2026-11-07T23%3A59%3A59Z&start=2026-11-01T00%3A00%3A00Z".clone() },
+        200u16,
+        "{\"total\":10,\"total_events\":1,\"total_utc\":9}",
+    )
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(first)
+        .with_route(prev)
+        .with_route(stats_route(http.Method.Get, "/api/v0/stats/hits", "{\"hits\":[],\"more\":false}"))
+        .with_route(stats_route(http.Method.Get, "/api/v0/stats/toprefs", "{\"stats\":[],\"more\":false}"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://api.example.com", "stats", "blog", "--from", "2026-11-08", "--to", "2026-11-14", "--previous"]) == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("previous 2026-11-01T00:00:00Z .. 2026-11-07T23:59:59Z\n")
+        assert out.contains("previous visitors: 10\nprevious events: 1\nprevious utc visitors: 9\n")
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4u64
+        assert reqs[1].url.contains("start=2026-11-01T00%3A00%3A00Z")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["--json", "--url", "https://api.example.com", "stats", "blog", "--from", "2026-11-08", "--to", "2026-11-14", "--previous"]) == 0u8
+        let doc: str = std.sys.Stdio.Capture.stdout_text()?
+        assert doc.contains("\"previous\": {")
+        assert doc.contains("\"total\": 10")
+        assert !doc.contains("\"stats\":")
+    }
+}
+
+test "stats path filter uses path refs" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(stats_route(http.Method.Get, "/api/v0/stats/total", "{\"total\":7,\"total_events\":0,\"total_utc\":7}"))
+        .with_route(stats_route(http.Method.Get, "/api/v0/stats/hits", "{\"hits\":[{\"count\":7,\"path_id\":101,\"path\":\"/docs/start\",\"title\":\"Start\"}],\"more\":false}"))
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/api/v0/stats/hits/101".clone() }, 200u16, "{\"refs\":[{\"name\":\"Google\",\"count\":4,\"ref_scheme\":\"g\"}],\"more\":false}"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://api.example.com", "stats", "blog", "--path", "/docs/start"]) == 0u8
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        assert reqs[0].url.contains("include_paths=%2Fdocs%2Fstart")
+        assert reqs[0].url.contains("path_by_name=true")
+        assert reqs[2].url.contains("/api/v0/stats/hits/101")
+        assert !reqs[2].url.contains("include_paths")
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Google")
+    }
+}
+
+test "stats path with no hits skips referrer call" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(stats_route(http.Method.Get, "/api/v0/stats/total", "{\"total\":0,\"total_events\":0,\"total_utc\":0}"))
+        .with_route(stats_route(http.Method.Get, "/api/v0/stats/hits", "{\"hits\":[],\"more\":false}"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://api.example.com", "stats", "blog", "--path", "/none"]) == 0u8
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("  (none)\n")
+    }
+}
+
+test "stats error writes nothing" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(stats_route(http.Method.Get, "/api/v0/stats/total", "{\"total\":5,\"total_events\":1,\"total_utc\":4}"))
+        .with_route(stats_route(http.Method.Get, "/api/v0/stats/hits", "{\"hits\":[{\"count\":3,\"path\":\"/\"}],\"more\":false}"))
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/api/v0/stats/toprefs".clone() }, 500u16, "{\"error\":\"unavailable\"}"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://api.example.com", "stats", "blog"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("HTTP 500: unavailable")
+    }
+}
+
+test "stats all stops after 100 pages and suppresses hints" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(stats_route(http.Method.Get, "/api/v0/stats/total", "{\"total\":1,\"total_events\":0,\"total_utc\":1}"))
+        .with_route(stats_route(http.Method.Get, "/api/v0/stats/hits", "{\"hits\":[{\"count\":1,\"path_id\":1,\"path\":\"/p\"}],\"more\":true}"))
+        .with_route(stats_route(http.Method.Get, "/api/v0/stats/toprefs", "{\"stats\":[{\"name\":\"R\",\"count\":1}],\"more\":true}"))
+        .with_route(stats_route(http.Method.Get, "/api/v0/stats/browsers", "{\"stats\":[{\"name\":\"Firefox\",\"count\":1}],\"more\":true}"))
+        .with_route(stats_route(http.Method.Get, "/api/v0/stats/sizes", "{\"stats\":[{\"name\":\"phone\",\"count\":1}],\"more\":true}"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--json", "--url", "https://api.example.com", "stats", "blog", "--all", "--with", "browsers,sizes"]) == 0u8
+        let doc: str = std.sys.Stdio.Capture.stdout_text()?
+        assert doc.contains("\"more_pages\": true")
+        assert doc.contains("\"more_referrers\": true")
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 302u64
+        assert !doc.contains("raise --top")
+    }
+}
+
+test "stats all 414 maps to actionable error" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(stats_route(http.Method.Get, "/api/v0/stats/total", "{\"total\":1,\"total_events\":0,\"total_utc\":1}"))
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/api/v0/stats/hits".clone() }, 414u16, ""))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://api.example.com", "stats", "blog", "--all"]) == 1u8
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("exclude_paths query (0 path ids) exceeded the server/proxy request-line limit (HTTP 414)")
+    }
+}

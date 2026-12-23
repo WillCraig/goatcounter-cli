@@ -1,0 +1,6 @@
+namespace gcli
+
+/// Stamped by `bun scripts/build.ts` immediately before a build and restored
+/// afterwards. Empty in source control so plain `blood check`/`blood test`
+/// work; the build script fills it with the git-derived MAJOR.MINOR.PATCH.
+pub const BAKED_VERSION: str = "";

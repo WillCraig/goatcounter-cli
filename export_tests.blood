@@ -1,0 +1,165 @@
+namespace gcli
+
+fn export_start_route(id: i64, extra: str) -> http.StubRoute {
+    let body: str = if extra.is_empty() {
+        "{\"id\":$id,\"format\":\"csv\",\"finished_at\":\"2026-12-18T10:01:00Z\"}"
+    } else {
+        "{\"id\":$id,\"format\":\"csv\",\"finished_at\":\"2026-12-18T10:01:00Z\",$extra}"
+    }
+    http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/api/v0/export".clone() }, 202u16, body)
+}
+
+fn export_gzip_route(id: i64, csv: str) -> http.StubRoute {
+    let data: Vec<u8> = std.bytes.of_str(csv)
+    let gz: Vec<u8> = std.compress.gzip.compress(data.view_of())
+    let hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    try { hdrs.set("Content-Type", "application/gzip")? } catch { _ => () }
+    http.StubRoute.ok(
+        http.Method.Get,
+        http.StubMatch.Exact { path: "/api/v0/export/$id/download".clone() },
+        200u16,
+        move hdrs,
+        move gz,
+    )
+}
+
+test "export to file downloads gunzips and writes 0600-style file" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(export_start_route(77i64, "\"num_rows\":12,\"last_hit_id\":345"))
+        .with_route(export_gzip_route(77i64, "path,count\n/,3\n/signup,1\n"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://api.example.com", "export", "blog", "--out", "out.csv"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "out.csv\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "export 77 started\nwrote 25 bytes to out.csv\n"
+        assert std.sys.Fs.read_text("out.csv")? == "path,count\n/,3\n/signup,1\n"
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0].method is http.Method.Post
+        assert reqs[1].method is http.Method.Get
+        assert reqs[1].url == "https://api.example.com/api/v0/export/77/download"
+    }
+}
+
+test "export json with out omits csv and includes path" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(export_start_route(78i64, "\"num_rows\":2,\"last_hit_id\":999"))
+        .with_route(export_gzip_route(78i64, "path,count\n/a,1\n"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--json", "--url", "https://api.example.com", "export", "blog", "--out", "saved.csv"]) == 0u8
+        let doc: str = std.sys.Stdio.Capture.stdout_text()?
+        assert doc.contains("\"id\": 78")
+        assert doc.contains("\"bytes\": 16")
+        assert doc.contains("\"num_rows\": 2")
+        assert doc.contains("\"last_hit_id\": 999")
+        assert doc.contains("\"path\": \"saved.csv\"")
+        assert !doc.contains("\"csv\":")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert std.sys.Fs.read_text("saved.csv")? == "path,count\n/a,1\n"
+    }
+}
+
+test "export json without out embeds csv" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(export_start_route(79i64, ""))
+        .with_route(export_gzip_route(79i64, "path,count\n/b,2\n"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--json", "--url", "https://api.example.com", "export", "blog"]) == 0u8
+        let doc: str = std.sys.Stdio.Capture.stdout_text()?
+        assert doc.contains("\"format\": \"csv\"")
+        assert doc.contains("\"id\": 79")
+        assert doc.contains("path,count\\n/b,2\\n")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "export text to stdout writes raw csv" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(export_start_route(80i64, ""))
+        .with_route(export_gzip_route(80i64, "a,b\n1,2\n"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://api.example.com", "export", "blog"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "a,b\n1,2\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "export 80 started\nwrote 8 bytes\n"
+    }
+}
+
+test "export resume by id does not post" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/api/v0/export/77".clone() }, 200u16, "{\"id\":77,\"format\":\"csv\",\"finished_at\":\"2026-12-18T10:01:00Z\"}"))
+        .with_route(export_gzip_route(77i64, "x\n1\n"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--json", "--url", "https://api.example.com", "export", "blog", "--id", "77"]) == 0u8
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0].method is http.Method.Get
+        assert reqs[0].url == "https://api.example.com/api/v0/export/77"
+        assert reqs[1].url == "https://api.example.com/api/v0/export/77/download"
+        let doc: str = std.sys.Stdio.Capture.stdout_text()?
+        assert doc.contains("\"csv\": \"x\\n1\\n\"")
+    }
+}
+
+test "export start-from-hit-id posts field" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(export_start_route(81i64, ""))
+        .with_route(export_gzip_route(81i64, "z\n"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://api.example.com", "export", "blog", "--start-from-hit-id", "5"]) == 0u8
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs[0].method is http.Method.Post
+        match reqs[0].body {
+            http.ClientBody.Json { data } => {
+                assert data == "{\"format\":\"csv\",\"start_from_hit_id\":5}"
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "export failed and gone errors" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/api/v0/export".clone() }, 202u16, "{\"id\":90,\"format\":\"csv\",\"finished_at\":\"2026-12-18T10:01:00Z\",\"error\":\"boom\"}"))
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/api/v0/export/91".clone() }, 200u16, "{\"id\":91,\"format\":\"csv\",\"finished_at\":\"2026-12-18T10:01:00Z\"}"))
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/api/v0/export/91/download".clone() }, 410u16, "{\"error\":\"deleted\"}"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://api.example.com", "export", "blog"]) == 1u8
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("export 90: boom")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["--json", "--url", "https://api.example.com", "export", "blog", "--id", "91"]) == 1u8
+        let err2: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err2.contains("export 91 file is gone")
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        // POST 90 (failed before download), then GET 91 + GET 91/download (no replacement POST)
+        assert reqs.len() == 3u64
+        assert reqs[1].method is http.Method.Get
+        assert reqs[2].method is http.Method.Get
+    }
+}
+
+test "export missing id is an error" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/api/v0/export".clone() }, 202u16, "{\"format\":\"csv\"}"))
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("GOATCOUNTER_TOKEN", "tok")
+        assert run(["--url", "https://api.example.com", "export", "blog"]) == 1u8
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("export response did not include an id")
+    }
+}

@@ -3,3 +3,6 @@
 /gcli.exe
 *.test
 *.out
+
+# Blood toolchain state
+.blood/
