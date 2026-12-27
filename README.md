@@ -22,7 +22,7 @@ Pin a version with `GCLI_VERSION=v0.1.28`.
 
 ### From source
 
-You need the Blood toolchain (`0.0.19` verified; `blood` on `PATH`), Bun, and Clang 16+. Then:
+You need the Blood toolchain (`0.0.24` verified; `blood` on `PATH`), Bun, and Clang 16+. Then:
 
 ```sh
 bun scripts/build.ts -o gcli

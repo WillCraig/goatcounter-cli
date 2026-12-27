@@ -23,7 +23,7 @@ permissions:
   contents: write
 
 env:
-  BLOOD_VERSION: "0.0.19"
+  BLOOD_VERSION: "0.0.24"
 
 jobs:
   build:
@@ -87,6 +87,9 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
           sh /tmp/blood-install.sh --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch packages
+        run: blood pkg fetch
 
       - name: Build
         env:
