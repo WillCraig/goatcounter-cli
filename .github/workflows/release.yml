@@ -88,6 +88,9 @@ jobs:
           sh /tmp/blood-install.sh --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
+      - name: Fetch packages
+        run: blood pkg fetch
+
       - name: Build
         env:
           BLOOD_TARGET: ${{ matrix.blood_target }}
